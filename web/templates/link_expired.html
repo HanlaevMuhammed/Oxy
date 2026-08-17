@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>Oxygen Proxy — Ссылка недействительна</title>
+	<link rel="icon" type="image/svg+xml"
+		href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000000'/%3E%3Ctext x='16' y='22' font-family='Helvetica, Arial, sans-serif' font-size='20' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EO%3C/text%3E%3C/svg%3E">
+	<style>
+		:root {
+			--bg: #000000;
+			--card: #0a0a0a;
+			--border: #333333;
+			--text: #ffffff;
+			--muted: #888888;
+			--font-heading: "Helvetica Neue", Helvetica, Arial, sans-serif;
+			--font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			height: 100%;
+		}
+
+		body {
+			margin: 0;
+			display: flex;
+			flex-direction: column;
+			min-height: 100vh;
+			background: var(--bg);
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			line-height: 1.5;
+		}
+
+		.page {
+			width: 100%;
+			max-width: 640px;
+			margin: 0 auto;
+			padding: 0 20px;
+			display: flex;
+			flex-direction: column;
+			flex: 1;
+		}
+
+		.top {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 20px 0 16px;
+		}
+
+		.brand {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+		}
+
+		.brand-mark {
+			width: 28px;
+			height: 28px;
+			object-fit: contain;
+			display: block;
+		}
+
+		.brand-text {
+			font-family: var(--font-heading);
+			font-size: 13px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+		}
+
+		main {
+			flex: 1;
+			display: flex;
+			flex-direction: column;
+			justify-content: center;
+			padding-bottom: 24px;
+		}
+
+		.card {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 24px 20px;
+			text-align: center;
+		}
+
+		.dot {
+			color: var(--text);
+			font-size: 11px;
+		}
+
+		.badge {
+			display: inline-flex;
+			align-items: center;
+			gap: 8px;
+			font-family: var(--font-heading);
+			font-size: 13px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+			text-transform: uppercase;
+			margin-bottom: 12px;
+		}
+
+		.desc {
+			color: var(--muted);
+			font-size: 13.5px;
+			line-height: 1.6;
+			margin-bottom: 20px;
+		}
+
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			padding: 13px 22px;
+			border-radius: 0;
+			border: 1px solid var(--text);
+			background: var(--text);
+			color: var(--bg);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			font-weight: 700;
+			cursor: pointer;
+			text-decoration: none;
+			transition: background 0.15s ease, color 0.15s ease;
+		}
+
+		.btn:hover {
+			background: transparent;
+			color: var(--text);
+		}
+
+		footer.site {
+			padding: 16px 0 20px;
+			border-top: 1px solid var(--border);
+			text-align: center;
+			color: var(--muted);
+			font-size: 12px;
+			font-family: var(--font-mono);
+		}
+
+		footer.site a {
+			color: var(--muted);
+			text-decoration: none;
+		}
+
+		footer.site a:hover {
+			color: var(--text);
+		}
+	</style>
+</head>
+
+<body>
+	<div class="page">
+		<header class="top">
+			<div class="brand">
+				<img class="brand-mark" src="/img/logo.png" alt="Oxygen Proxy">
+				<span class="brand-text">OXYGEN PROXY</span>
+			</div>
+		</header>
+
+		<main>
+			<div class="card">
+				<div class="badge"><span class="dot">○</span>Ссылка недействительна</div>
+				<div class="desc">
+					Она устарела (ссылки действуют 24 часа) или уже была заменена новой.<br>
+					Откройте бота в Telegram и отправьте <b>/start</b> — вы получите свежую ссылку в кабинет.
+				</div>
+				{{if .BotUsername}}
+				<a class="btn" href="https://t.me/{{.BotUsername}}" target="_blank" rel="noopener">Открыть бота</a>
+				{{end}}
+			</div>
+		</main>
+
+		<footer class="site">Oxygen Proxy · 2026 · <a href="https://t.me/oxyproxytg">Channel</a></footer>
+	</div>
+</body>
+
+</html>

@@ -1,0 +1,67 @@
+name: OxygenProxy
+
+options:
+  bundleIdPrefix: com.oxyproxy
+  deploymentTarget:
+    iOS: "15.0"
+  developmentLanguage: en
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    ENABLE_BITCODE: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    CODE_SIGN_STYLE: Automatic
+
+targets:
+  OxygenProxy:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: OxygenProxy
+        excludes:
+          - "Info.plist"
+          - "*.entitlements"
+    info:
+      path: OxygenProxy/Info.plist
+      properties:
+        CFBundleDisplayName: Oxygen Proxy
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSRequiresIPhoneOS: true
+        UILaunchScreen: {}
+        UIRequiredDeviceCapabilities: [arm64]
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    entitlements:
+      path: OxygenProxy/OxygenProxy.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.oxyproxy
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.oxyproxy.app
+        PRODUCT_NAME: OxygenProxy
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+schemes:
+  OxygenProxy:
+    build:
+      targets:
+        OxygenProxy: all
+    run:
+      config: Debug
+    archive:
+      config: Release

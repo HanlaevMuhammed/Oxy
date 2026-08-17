@@ -1,0 +1,468 @@
+package db
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+// TokenTTL is how long a freshly issued access token stays valid. Tokens
+// are reissued on every /start (see DB.RegenerateToken), so an old link
+// simply stops working once a newer one has been issued or TokenTTL has
+// passed — whichever comes first.
+const TokenTTL = 24 * time.Hour
+
+// User represents a row in the users table.
+type User struct {
+	ID                        int64
+	TelegramID                int64
+	Token                     string
+	TokenCreatedAt            time.Time
+	TokenUsedAt               time.Time
+	Config                    string
+	ClientIP                  string
+	ClientPrivateKey          string
+	ClientPublicKey           string
+	AutoRenew                 bool
+	Email                     string
+	TrialUsed                 bool
+	SubscriptionID            string
+	SubscriptionLastChargedAt time.Time
+	VlessUUID                 string
+	ExpiresAt                 time.Time
+	CreatedAt                 time.Time
+}
+
+// IsActive reports whether the user's subscription is currently valid.
+func (u *User) IsActive() bool {
+	return !u.ExpiresAt.IsZero() && u.ExpiresAt.After(time.Now())
+}
+
+// DaysLeft returns the number of whole days left until expiry (never negative).
+func (u *User) DaysLeft() int {
+	if !u.IsActive() {
+		return 0
+	}
+	d := int(time.Until(u.ExpiresAt).Hours() / 24)
+	if d < 0 {
+		return 0
+	}
+	return d + 1
+}
+
+// TokenValid reports whether the user's current access token is still
+// within its validity window.
+func (u *User) TokenValid() bool {
+	if u.Token == "" || u.TokenCreatedAt.IsZero() {
+		return false
+	}
+	return time.Since(u.TokenCreatedAt) < TokenTTL
+}
+
+// DB wraps the underlying sql.DB connection.
+type DB struct {
+	conn *sql.DB
+}
+
+// Open opens (creating if necessary) the sqlite database at path and
+// ensures the schema is present.
+func Open(path string) (*DB, error) {
+	conn, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// modernc.org/sqlite does not support concurrent writers well; a single
+	// connection avoids "database is locked" errors.
+	conn.SetMaxOpenConns(1)
+
+	if err := conn.Ping(); err != nil {
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+
+	d := &DB{conn: conn}
+	if err := d.migrate(); err != nil {
+		return nil, fmt.Errorf("migrate: %w", err)
+	}
+	return d, nil
+}
+
+func (d *DB) Close() error {
+	return d.conn.Close()
+}
+
+func (d *DB) migrate() error {
+	const schema = `
+CREATE TABLE IF NOT EXISTS users (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	telegram_id INTEGER UNIQUE,
+	token TEXT UNIQUE,
+	config TEXT,
+	client_ip TEXT,
+	client_private_key TEXT,
+	client_public_key TEXT,
+	auto_renew INTEGER NOT NULL DEFAULT 1,
+	email TEXT,
+	trial_used INTEGER NOT NULL DEFAULT 0,
+	subscription_id TEXT,
+	subscription_last_charged_at DATETIME,
+	vless_uuid TEXT,
+	token_created_at DATETIME,
+	token_used_at DATETIME,
+	expires_at DATETIME,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS platega_payments (
+	transaction_id TEXT PRIMARY KEY,
+	telegram_id INTEGER NOT NULL,
+	months INTEGER NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+`
+	if _, err := d.conn.Exec(schema); err != nil {
+		return err
+	}
+
+	// Columns added after the table originally shipped need to be
+	// backfilled onto existing databases; SQLite has no "ADD COLUMN IF NOT
+	// EXISTS", so a "duplicate column name" error from a column that's
+	// already there is simply ignored.
+	columns := []struct{ name, definition string }{
+		{"auto_renew", "INTEGER NOT NULL DEFAULT 1"},
+		{"email", "TEXT"},
+		{"trial_used", "INTEGER NOT NULL DEFAULT 0"},
+		{"subscription_id", "TEXT"},
+		{"subscription_last_charged_at", "DATETIME"},
+		{"vless_uuid", "TEXT"},
+		{"token_created_at", "DATETIME"},
+		{"token_used_at", "DATETIME"},
+	}
+	for _, c := range columns {
+		_, err := d.conn.Exec(fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", c.name, c.definition))
+		if err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+			return fmt.Errorf("add %s column: %w", c.name, err)
+		}
+	}
+
+	// Rows created before token_created_at existed have no basis for
+	// TokenValid; backfill from created_at so migration doesn't leave the
+	// column simply NULL. Old accounts naturally get a fresh timestamp the
+	// next time they run /start regardless.
+	if _, err := d.conn.Exec(`UPDATE users SET token_created_at = created_at WHERE token_created_at IS NULL`); err != nil {
+		return fmt.Errorf("backfill token_created_at: %w", err)
+	}
+
+	return nil
+}
+
+func generateToken() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// CreateUser inserts a new user row for the given telegram ID with a fresh
+// access token (immediately valid for TokenTTL) and returns the created
+// record.
+func (d *DB) CreateUser(telegramID int64) (*User, error) {
+	token, err := generateToken()
+	if err != nil {
+		return nil, fmt.Errorf("generate token: %w", err)
+	}
+
+	_, err = d.conn.Exec(
+		`INSERT INTO users (telegram_id, token, token_created_at) VALUES (?, ?, ?)`,
+		telegramID, token, time.Now(),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("insert user: %w", err)
+	}
+
+	return d.GetByTelegramID(telegramID)
+}
+
+// RegenerateToken issues a fresh access token for the user, immediately
+// invalidating whatever token they had before (and clearing token_used_at
+// so the new link's first use is tracked independently), and returns it.
+func (d *DB) RegenerateToken(telegramID int64) (string, error) {
+	token, err := generateToken()
+	if err != nil {
+		return "", fmt.Errorf("generate token: %w", err)
+	}
+	_, err = d.conn.Exec(
+		`UPDATE users SET token = ?, token_created_at = ?, token_used_at = NULL WHERE telegram_id = ?`,
+		token, time.Now(), telegramID,
+	)
+	if err != nil {
+		return "", fmt.Errorf("update token: %w", err)
+	}
+	return token, nil
+}
+
+// MarkTokenUsed records the first time a token was used to open the
+// cabinet, for audit purposes — it does not affect token validity, which
+// is time-based only (see User.TokenValid).
+func (d *DB) MarkTokenUsed(telegramID int64) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET token_used_at = ? WHERE telegram_id = ? AND token_used_at IS NULL`,
+		time.Now(), telegramID,
+	)
+	return err
+}
+
+const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, token_created_at, token_used_at, expires_at, created_at`
+
+func scanUser(row *sql.Row) (*User, error) {
+	var u User
+	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID sql.NullString
+	var autoRenew, trialUsed int64
+	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
+
+	err := row.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
+		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	u.Config = config.String
+	u.ClientIP = clientIP.String
+	u.ClientPrivateKey = privKey.String
+	u.ClientPublicKey = pubKey.String
+	u.AutoRenew = autoRenew != 0
+	u.Email = email.String
+	u.TrialUsed = trialUsed != 0
+	u.SubscriptionID = subscriptionID.String
+	u.VlessUUID = vlessUUID.String
+	if subscriptionLastChargedAt.Valid {
+		u.SubscriptionLastChargedAt = subscriptionLastChargedAt.Time
+	}
+	if tokenCreatedAt.Valid {
+		u.TokenCreatedAt = tokenCreatedAt.Time
+	}
+	if tokenUsedAt.Valid {
+		u.TokenUsedAt = tokenUsedAt.Time
+	}
+	if expiresAt.Valid {
+		u.ExpiresAt = expiresAt.Time
+	}
+	if createdAt.Valid {
+		u.CreatedAt = createdAt.Time
+	}
+	return &u, nil
+}
+
+// GetByTelegramID looks up a user by their Telegram ID. Returns (nil, nil)
+// if no such user exists.
+func (d *DB) GetByTelegramID(telegramID int64) (*User, error) {
+	row := d.conn.QueryRow(`SELECT `+userColumns+` FROM users WHERE telegram_id = ?`, telegramID)
+	return scanUser(row)
+}
+
+// GetByToken looks up a user by their access token. Returns (nil, nil) if
+// no such user exists. Does not check TokenValid — callers that care about
+// expiry should check user.TokenValid() themselves.
+func (d *DB) GetByToken(token string) (*User, error) {
+	row := d.conn.QueryRow(`SELECT `+userColumns+` FROM users WHERE token = ?`, token)
+	return scanUser(row)
+}
+
+// GetByEmail looks up a user by their bound email address (case
+// insensitive). Returns (nil, nil) if no such user exists.
+func (d *DB) GetByEmail(email string) (*User, error) {
+	row := d.conn.QueryRow(`SELECT `+userColumns+` FROM users WHERE email IS NOT NULL AND lower(email) = lower(?)`, email)
+	return scanUser(row)
+}
+
+// SetEmail binds an email address to the user's account, used for /status
+// display and access recovery.
+func (d *DB) SetEmail(telegramID int64, email string) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET email = ? WHERE telegram_id = ?`,
+		email, telegramID,
+	)
+	return err
+}
+
+// UpdateConfig stores the generated WireGuard config and peer material for
+// a user, identified by Telegram ID.
+func (d *DB) UpdateConfig(telegramID int64, config, clientIP, clientPrivateKey, clientPublicKey string) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET config = ?, client_ip = ?, client_private_key = ?, client_public_key = ? WHERE telegram_id = ?`,
+		config, clientIP, clientPrivateKey, clientPublicKey, telegramID,
+	)
+	return err
+}
+
+// UpdateExpiry sets a user's subscription expiry date.
+func (d *DB) UpdateExpiry(telegramID int64, expiresAt time.Time) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET expires_at = ? WHERE telegram_id = ?`,
+		expiresAt, telegramID,
+	)
+	return err
+}
+
+// SetAutoRenew updates a user's auto-renewal preference.
+func (d *DB) SetAutoRenew(telegramID int64, enabled bool) error {
+	value := 0
+	if enabled {
+		value = 1
+	}
+	_, err := d.conn.Exec(
+		`UPDATE users SET auto_renew = ? WHERE telegram_id = ?`,
+		value, telegramID,
+	)
+	return err
+}
+
+// SetSubscriptionID records (or, with an empty string, clears) the
+// Platega recurring-subscription ID tied to a user's account.
+func (d *DB) SetSubscriptionID(telegramID int64, subscriptionID string) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET subscription_id = ? WHERE telegram_id = ?`,
+		subscriptionID, telegramID,
+	)
+	return err
+}
+
+// GetSubscriptionID returns the user's current Platega subscription ID, or
+// "" if they don't have one (never opted in, or it was cancelled).
+func (d *DB) GetSubscriptionID(telegramID int64) (string, error) {
+	var subscriptionID sql.NullString
+	row := d.conn.QueryRow(`SELECT subscription_id FROM users WHERE telegram_id = ?`, telegramID)
+	if err := row.Scan(&subscriptionID); err != nil {
+		if err == sql.ErrNoRows {
+			return "", nil
+		}
+		return "", err
+	}
+	return subscriptionID.String, nil
+}
+
+// GetUserBySubscriptionID looks up the user a Platega subscription ID
+// belongs to — used to attribute a recurring-charge webhook (which carries
+// only the subscription ID, none of our own metadata) back to a user.
+// Returns (nil, nil) if no user has this subscription ID.
+func (d *DB) GetUserBySubscriptionID(subscriptionID string) (*User, error) {
+	row := d.conn.QueryRow(`SELECT `+userColumns+` FROM users WHERE subscription_id = ?`, subscriptionID)
+	return scanUser(row)
+}
+
+// MarkSubscriptionCharged records that a subscription's recurring charge
+// was just credited, so a retried webhook delivery for the same charge can
+// be recognized and skipped (see subscriptionChargeCooldown in the web
+// package) — Platega's recurring-charge webhooks appear to reuse the
+// subscription's own ID on every delivery rather than minting a fresh ID
+// per charge, so there's no per-charge ID to dedupe on directly.
+func (d *DB) MarkSubscriptionCharged(telegramID int64) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET subscription_last_charged_at = ? WHERE telegram_id = ?`,
+		time.Now(), telegramID,
+	)
+	return err
+}
+
+// SetTrialUsed marks that a user has claimed their free trial, so they
+// can't claim it again on a future /start (e.g. after it expires).
+func (d *DB) SetTrialUsed(telegramID int64) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET trial_used = 1 WHERE telegram_id = ?`,
+		telegramID,
+	)
+	return err
+}
+
+// SetVlessUUID records (or, with an empty string, clears) a user's VLESS
+// client UUID, mirroring how WireGuard peer material is stored — the VLESS
+// URL itself (SNI, Reality keys, entry host/port) is server-wide and never
+// stored per user; only the UUID is.
+func (d *DB) SetVlessUUID(telegramID int64, vlessUUID string) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET vless_uuid = ? WHERE telegram_id = ?`,
+		vlessUUID, telegramID,
+	)
+	return err
+}
+
+// DeletePeer clears the stored WireGuard peer material for a user without
+// removing the account itself. Used before a fresh peer is provisioned.
+func (d *DB) DeletePeer(telegramID int64) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET config = '', client_ip = '', client_private_key = '', client_public_key = '' WHERE telegram_id = ?`,
+		telegramID,
+	)
+	return err
+}
+
+// SavePlategaPayment records a freshly created Platega payment so it can be
+// attributed back to the right user and tariff later — Platega's webhook
+// body carries only the transaction ID and payment status, not any of our
+// own metadata, so this row is the only link between the two.
+func (d *DB) SavePlategaPayment(transactionID string, telegramID int64, months int) error {
+	_, err := d.conn.Exec(
+		`INSERT INTO platega_payments (transaction_id, telegram_id, months) VALUES (?, ?, ?)`,
+		transactionID, telegramID, months,
+	)
+	return err
+}
+
+// TakePlategaPayment looks up a pending Platega payment and deletes it in
+// the same transaction, so a retried webhook delivery for the same
+// transaction finds nothing the second time and can't double-credit a
+// subscription. found is false if the transaction is unknown or was
+// already taken by a previous call.
+func (d *DB) TakePlategaPayment(transactionID string) (telegramID int64, months int, found bool, err error) {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer tx.Rollback()
+
+	row := tx.QueryRow(`SELECT telegram_id, months FROM platega_payments WHERE transaction_id = ?`, transactionID)
+	if err := row.Scan(&telegramID, &months); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, 0, false, nil
+		}
+		return 0, 0, false, err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM platega_payments WHERE transaction_id = ?`, transactionID); err != nil {
+		return 0, 0, false, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, false, err
+	}
+
+	return telegramID, months, true, nil
+}
+
+// UsedIPs returns every client_ip currently assigned to a user, so the
+// caller can pick the next free address from the pool.
+func (d *DB) UsedIPs() (map[string]bool, error) {
+	rows, err := d.conn.Query(`SELECT client_ip FROM users WHERE client_ip IS NOT NULL AND client_ip != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	used := make(map[string]bool)
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err != nil {
+			return nil, err
+		}
+		used[ip] = true
+	}
+	return used, rows.Err()
+}

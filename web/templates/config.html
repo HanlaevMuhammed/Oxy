@@ -1,0 +1,430 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>Oxygen Proxy — Конфигурация</title>
+	<link rel="icon" type="image/svg+xml"
+		href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000000'/%3E%3Ctext x='16' y='22' font-family='Helvetica, Arial, sans-serif' font-size='20' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EO%3C/text%3E%3C/svg%3E">
+	<style>
+		:root {
+			--bg: #000000;
+			--card: #0a0a0a;
+			--border: #333333;
+			--text: #ffffff;
+			--muted: #888888;
+			--danger: #888888;
+			--code-bg: #050505;
+			--code-border: #333333;
+			--font-heading: "Helvetica Neue", Helvetica, Arial, sans-serif;
+			--font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			height: 100%;
+		}
+
+		body {
+			margin: 0;
+			display: flex;
+			flex-direction: column;
+			min-height: 100vh;
+			background: var(--bg);
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			line-height: 1.5;
+		}
+
+		.page {
+			width: 100%;
+			max-width: 640px;
+			margin: 0 auto;
+			padding: 0 20px;
+			display: flex;
+			flex-direction: column;
+			flex: 1;
+		}
+
+		.top {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 20px 0 16px;
+		}
+
+		.brand {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+		}
+
+		.brand-mark {
+			width: 28px;
+			height: 28px;
+			object-fit: contain;
+			display: block;
+		}
+
+		.brand-text {
+			font-family: var(--font-heading);
+			font-size: 13px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+		}
+
+		.crumb {
+			display: flex;
+			align-items: center;
+			gap: 10px;
+			padding: 0 0 16px;
+		}
+
+		.crumb a {
+			color: var(--muted);
+			text-decoration: none;
+			font-size: 15px;
+			transition: color 0.15s ease;
+		}
+
+		.crumb a:hover {
+			color: var(--text);
+		}
+
+		.crumb h1 {
+			font-family: var(--font-heading);
+			font-size: 15px;
+			font-weight: 700;
+			margin: 0;
+			color: var(--text);
+		}
+
+		main {
+			flex: 1;
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			padding-bottom: 24px;
+		}
+
+		.card {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 16px;
+		}
+
+		.card-title {
+			font-family: var(--font-heading);
+			font-size: 12.5px;
+			font-weight: 700;
+			color: var(--muted);
+			text-transform: uppercase;
+			letter-spacing: 0.05em;
+			margin-bottom: 12px;
+		}
+
+		.code-block {
+			background: var(--code-bg);
+			border: 1px solid var(--code-border);
+			border-radius: 0;
+			padding: 14px;
+			margin: 0 0 12px;
+			color: var(--text);
+			font-family: var(--font-mono);
+			font-size: 12px;
+			line-height: 1.7;
+			white-space: pre-wrap;
+			word-break: break-all;
+			max-height: 280px;
+			overflow-y: auto;
+			min-height: 56px;
+		}
+
+		.code-block.loading {
+			color: var(--muted);
+		}
+
+		.btn-row {
+			display: flex;
+			gap: 10px;
+		}
+
+		.btn-row .btn {
+			width: auto;
+			flex: 1;
+		}
+
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			width: 100%;
+			padding: 13px 16px;
+			border-radius: 0;
+			border: 1px solid var(--text);
+			background: transparent;
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			font-weight: 700;
+			cursor: pointer;
+			transition: background 0.15s ease, color 0.15s ease;
+		}
+
+		.btn:hover:not(:disabled) {
+			background: var(--text);
+			color: var(--bg);
+		}
+
+		.btn:disabled {
+			opacity: 0.55;
+			cursor: default;
+		}
+
+		.steps {
+			list-style: none;
+			margin: 0;
+			padding: 0;
+		}
+
+		.steps li {
+			display: flex;
+			gap: 12px;
+			padding: 9px 0;
+			font-size: 13.5px;
+			align-items: flex-start;
+		}
+
+		.steps li:not(:last-child) {
+			border-bottom: 1px solid var(--border);
+		}
+
+		.step-num {
+			flex-shrink: 0;
+			width: 20px;
+			height: 20px;
+			border-radius: 0;
+			background: transparent;
+			border: 1px solid var(--text);
+			color: var(--text);
+			font-family: var(--font-mono);
+			font-size: 11px;
+			font-weight: 700;
+			display: flex;
+			align-items: center;
+			justify-content: center;
+		}
+
+		footer.site {
+			padding: 16px 0 20px;
+			border-top: 1px solid var(--border);
+			text-align: center;
+			color: var(--muted);
+			font-size: 12px;
+			font-family: var(--font-mono);
+		}
+
+		footer.site a {
+			color: var(--muted);
+			text-decoration: none;
+		}
+
+		footer.site a:hover {
+			color: var(--text);
+		}
+
+		#toast {
+			position: fixed;
+			left: 50%;
+			bottom: 20px;
+			transform: translateX(-50%) translateY(10px);
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-left: 3px solid var(--text);
+			color: var(--text);
+			padding: 12px 16px;
+			border-radius: 0;
+			font-family: var(--font-mono);
+			font-size: 13px;
+			opacity: 0;
+			pointer-events: none;
+			transition: opacity 0.2s ease, transform 0.2s ease;
+			max-width: calc(100% - 40px);
+			z-index: 50;
+		}
+
+		#toast.show {
+			opacity: 1;
+			transform: translateX(-50%) translateY(0);
+		}
+
+		#toast.error {
+			border-left-color: var(--danger);
+			font-weight: 700;
+		}
+	</style>
+</head>
+
+<body>
+	<div class="page">
+		<header class="top">
+			<div class="brand">
+				<img class="brand-mark" src="/img/logo.png" alt="Oxygen Proxy">
+				<span class="brand-text">OXYGEN PROXY</span>
+			</div>
+		</header>
+
+		<div class="crumb">
+			<a href="/lk/{{.Token}}" aria-label="Назад">←</a>
+			<h1>Конфигурация</h1>
+		</div>
+
+		<main>
+			<div class="card">
+				<div class="card-title">Ссылка подписки</div>
+				<pre class="code-block" id="subLink">{{.SubURL}}</pre>
+				<div class="btn-row">
+					<button class="btn" id="copySubBtn">Скопировать</button>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-title">Как подключить</div>
+				<ol class="steps">
+					<li><span class="step-num">1</span><span>Скачайте Happ из App Store</span></li>
+					<li><span class="step-num">2</span><span>Скопируйте ссылку подписки выше</span></li>
+					<li><span class="step-num">3</span><span>В Happ: добавить подписку по ссылке</span></li>
+					<li><span class="step-num">4</span><span>Нажмите подключить</span></li>
+				</ol>
+			</div>
+
+			<div class="card">
+				<div class="card-title">Ссылка сервера (если нужно добавить вручную)</div>
+				<pre class="code-block loading" id="configLink">Загрузка...</pre>
+				<div class="btn-row">
+					<button class="btn" id="copyBtn">Скопировать</button>
+					<button class="btn" id="rotateBtn">Обновить</button>
+				</div>
+			</div>
+		</main>
+
+		<footer class="site">Oxygen Proxy · 2026 · <a href="https://t.me/oxyproxytg">Channel</a>
+		</footer>
+	</div>
+
+	<div id="toast"></div>
+
+	<script>
+		const TOKEN = {{.Token }};
+		const SUB_URL = {{.SubURL }};
+		const subLinkEl = document.getElementById('subLink');
+		const copySubBtn = document.getElementById('copySubBtn');
+		const configLinkEl = document.getElementById('configLink');
+		const copyBtn = document.getElementById('copyBtn');
+		const rotateBtn = document.getElementById('rotateBtn');
+		const toast = document.getElementById('toast');
+
+		async function copyText(text, el) {
+			try {
+				await navigator.clipboard.writeText(text);
+			} catch (e) {
+				const range = document.createRange();
+				range.selectNode(el);
+				window.getSelection().removeAllRanges();
+				window.getSelection().addRange(range);
+				document.execCommand('copy');
+				window.getSelection().removeAllRanges();
+			}
+		}
+
+		let currentLink = '';
+
+		function showToast(text, isError) {
+			toast.textContent = text;
+			toast.classList.toggle('error', Boolean(isError));
+			toast.classList.add('show');
+			setTimeout(() => toast.classList.remove('show'), 2500);
+		}
+
+		async function buildLink(token) {
+			const res = await fetch('/api/vless?token=' + encodeURIComponent(token));
+			const data = await res.json();
+			if (data.status === 'ok' && data.config) {
+				return data.config;
+			}
+			throw new Error('bad response');
+		}
+
+		function setLink(url) {
+			currentLink = url;
+			configLinkEl.textContent = url;
+			configLinkEl.classList.remove('loading');
+		}
+
+		async function loadConfig() {
+			try {
+				setLink(await buildLink(TOKEN));
+			} catch (e) {
+				configLinkEl.textContent = 'Не удалось загрузить ссылку';
+				configLinkEl.classList.remove('loading');
+				showToast('Ошибка загрузки ссылки', true);
+			}
+		}
+
+		copySubBtn.addEventListener('click', async () => {
+			await copyText(SUB_URL, subLinkEl);
+			const original = copySubBtn.textContent;
+			copySubBtn.textContent = 'Скопировано';
+			setTimeout(() => {
+				copySubBtn.textContent = original;
+			}, 2000);
+		});
+
+		copyBtn.addEventListener('click', async () => {
+			await copyText(currentLink, configLinkEl);
+			const original = copyBtn.textContent;
+			copyBtn.textContent = 'Скопировано';
+			setTimeout(() => {
+				copyBtn.textContent = original;
+			}, 2000);
+		});
+
+		rotateBtn.addEventListener('click', async () => {
+			const original = rotateBtn.textContent;
+			rotateBtn.disabled = true;
+			rotateBtn.textContent = 'Обновление...';
+			try {
+				const res = await fetch('/api/rotate', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ token: TOKEN })
+				});
+				const data = await res.json();
+				if (data.status === 'ok') {
+					setLink(await buildLink(TOKEN));
+					showToast('Ссылка обновлена');
+				} else {
+					showToast('Не удалось обновить ссылку', true);
+				}
+			} catch (e) {
+				showToast('Ошибка сети, попробуйте еще раз', true);
+			}
+			rotateBtn.disabled = false;
+			rotateBtn.textContent = original;
+		});
+
+		loadConfig();
+	</script>
+</body>
+
+</html>

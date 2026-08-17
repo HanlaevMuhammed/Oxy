@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>Oxygen Proxy — Корзина</title>
+	<link rel="icon" type="image/svg+xml"
+		href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000000'/%3E%3Ctext x='16' y='22' font-family='Helvetica, Arial, sans-serif' font-size='20' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EO%3C/text%3E%3C/svg%3E">
+	<style>
+		:root {
+			--bg: #000000;
+			--card: #0a0a0a;
+			--border: #333333;
+			--text: #ffffff;
+			--muted: #888888;
+			--danger: #888888;
+			--font-heading: "Helvetica Neue", Helvetica, Arial, sans-serif;
+			--font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			height: 100%;
+		}
+
+		body {
+			margin: 0;
+			display: flex;
+			flex-direction: column;
+			min-height: 100vh;
+			background: var(--bg);
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			line-height: 1.5;
+		}
+
+		.page {
+			width: 100%;
+			max-width: 640px;
+			margin: 0 auto;
+			padding: 0 20px;
+			display: flex;
+			flex-direction: column;
+			flex: 1;
+		}
+
+		.top {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 20px 0 16px;
+		}
+
+		.brand {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+		}
+
+		.brand-mark {
+			width: 28px;
+			height: 28px;
+			object-fit: contain;
+			display: block;
+		}
+
+		.brand-text {
+			font-family: var(--font-heading);
+			font-size: 13px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+		}
+
+		.crumb {
+			display: flex;
+			align-items: center;
+			gap: 10px;
+			padding: 0 0 16px;
+		}
+
+		.crumb a {
+			color: var(--muted);
+			text-decoration: none;
+			font-size: 15px;
+			transition: color 0.15s ease;
+		}
+
+		.crumb a:hover {
+			color: var(--text);
+		}
+
+		.crumb h1 {
+			font-family: var(--font-heading);
+			font-size: 15px;
+			font-weight: 700;
+			margin: 0;
+			color: var(--text);
+		}
+
+		main {
+			flex: 1;
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			padding-bottom: 24px;
+		}
+
+		.card {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 16px;
+		}
+
+		.card-title {
+			font-family: var(--font-heading);
+			font-size: 12.5px;
+			font-weight: 700;
+			color: var(--muted);
+			text-transform: uppercase;
+			letter-spacing: 0.05em;
+			margin-bottom: 12px;
+		}
+
+		.row {
+			display: flex;
+			justify-content: space-between;
+			padding: 9px 0;
+			border-bottom: 1px solid var(--border);
+			font-size: 13.5px;
+		}
+
+		.row:last-child {
+			border-bottom: none;
+			padding-bottom: 0;
+		}
+
+		.row span:first-child {
+			color: var(--muted);
+		}
+
+		.row span:last-child {
+			font-family: var(--font-mono);
+			font-weight: 600;
+			text-align: right;
+		}
+
+		.row.total span {
+			font-family: var(--font-mono);
+			font-weight: 700;
+			font-size: 20px;
+			color: var(--text);
+		}
+
+		.note {
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 10px 12px;
+			font-size: 12.5px;
+			color: var(--muted);
+			margin-top: 12px;
+		}
+
+		.btn-row {
+			display: flex;
+			flex-direction: column;
+			gap: 10px;
+		}
+
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			width: 100%;
+			padding: 13px 16px;
+			border-radius: 0;
+			border: 1px solid var(--text);
+			background: transparent;
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			font-weight: 700;
+			cursor: pointer;
+			transition: background 0.15s ease, color 0.15s ease;
+		}
+
+		.btn:hover:not(:disabled) {
+			background: var(--text);
+			color: var(--bg);
+		}
+
+		.btn.filled {
+			background: var(--text);
+			color: var(--bg);
+		}
+
+		.btn.filled:hover:not(:disabled) {
+			background: transparent;
+			color: var(--text);
+		}
+
+		.btn:disabled {
+			opacity: 0.5;
+			cursor: default;
+		}
+
+		.btn.text-danger {
+			border: none;
+			color: var(--danger);
+			font-weight: 700;
+			font-size: 12.5px;
+			padding: 8px;
+			background: none;
+		}
+
+		.btn.text-danger:hover {
+			color: var(--text);
+			background: none;
+		}
+
+		footer.site {
+			padding: 16px 0 20px;
+			border-top: 1px solid var(--border);
+			text-align: center;
+			color: var(--muted);
+			font-size: 12px;
+			font-family: var(--font-mono);
+		}
+
+		footer.site a {
+			color: var(--muted);
+			text-decoration: none;
+		}
+
+		footer.site a:hover {
+			color: var(--text);
+		}
+
+		#toast {
+			position: fixed;
+			left: 50%;
+			bottom: 20px;
+			transform: translateX(-50%) translateY(10px);
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-left: 3px solid var(--text);
+			color: var(--text);
+			padding: 12px 16px;
+			border-radius: 0;
+			font-family: var(--font-mono);
+			font-size: 13px;
+			opacity: 0;
+			pointer-events: none;
+			transition: opacity 0.2s ease, transform 0.2s ease;
+			max-width: calc(100% - 40px);
+			z-index: 50;
+		}
+
+		#toast.show {
+			opacity: 1;
+			transform: translateX(-50%) translateY(0);
+		}
+
+		#toast.error {
+			border-left-color: var(--danger);
+			font-weight: 700;
+		}
+	</style>
+</head>
+
+<body>
+	<div class="page">
+		<header class="top">
+			<div class="brand">
+				<img class="brand-mark" src="/img/logo.png" alt="Oxygen Proxy">
+				<span class="brand-text">OXYGEN PROXY</span>
+			</div>
+		</header>
+
+		<div class="crumb">
+			<a href="/lk/{{.Token}}/tariffs" aria-label="Назад">←</a>
+			<h1>Корзина</h1>
+		</div>
+
+		<main>
+			<div class="card" id="summaryCard">
+				<div class="card-title">Ваш заказ</div>
+				<div class="row"><span>Тариф</span><span id="sumMonths">—</span></div>
+				<div class="row"><span>Цена за мес.</span><span id="sumPerMonth">—</span></div>
+				<div class="row total"><span>Итого</span><span id="sumTotal">—</span></div>
+				{{if .HasActiveSub}}<div class="note">Дни добавятся к вашей текущей подписке</div>{{end}}
+			</div>
+
+			<div class="card">
+				<div class="btn-row">
+					<button class="btn filled" id="payBtn">Оплатить</button>
+					<button class="btn text-danger" id="removeBtn">Удалить из корзины</button>
+				</div>
+			</div>
+		</main>
+
+		<footer class="site">Oxygen Proxy · 2026 · <a href="https://t.me/oxy_proxybot">support@t.me/oxy_proxybot</a></footer>
+	</div>
+
+	<div id="toast"></div>
+
+	<script>
+		const TOKEN = {{.Token}};
+		const PRICES = {{.PricesJSON}};
+		const toast = document.getElementById('toast');
+
+		function showToast(text, isError) {
+			toast.textContent = text;
+			toast.classList.toggle('error', Boolean(isError));
+			toast.classList.add('show');
+			setTimeout(() => toast.classList.remove('show'), 2500);
+		}
+
+		function readCart() {
+			try {
+				const raw = localStorage.getItem('oxy_cart');
+				if (!raw) return null;
+				const cart = JSON.parse(raw);
+				if (cart.token !== TOKEN || !PRICES[cart.months]) return null;
+				return cart;
+			} catch (e) {
+				return null;
+			}
+		}
+
+		const cart = readCart();
+		if (!cart) {
+			window.location.href = '/lk/' + TOKEN + '/tariffs';
+		} else {
+			const price = PRICES[cart.months];
+			const perMonth = Math.floor(price / cart.months);
+			document.getElementById('sumMonths').textContent = cart.months + ' мес';
+			document.getElementById('sumPerMonth').textContent = perMonth + '₽';
+			document.getElementById('sumTotal').textContent = price + '₽';
+		}
+
+		document.getElementById('removeBtn').addEventListener('click', () => {
+			localStorage.removeItem('oxy_cart');
+			window.location.href = '/lk/' + TOKEN + '/tariffs';
+		});
+
+		async function payViaPlatega(btn, method) {
+			if (!cart) return;
+			const original = btn.textContent;
+			btn.disabled = true;
+			btn.textContent = 'Создаём платёж...';
+			try {
+				const res = await fetch('/api/create-platega-payment', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ token: TOKEN, months: cart.months, paymentMethod: method })
+				});
+				const data = await res.json();
+				if (data.status === 'ok' && data.redirect_url) {
+					window.location.href = data.redirect_url;
+					return;
+				}
+				throw new Error('bad response');
+			} catch (e) {
+				showToast('Не удалось создать платёж. Попробуйте позже', true);
+				btn.disabled = false;
+				btn.textContent = original;
+			}
+		}
+
+		document.getElementById('payBtn').addEventListener('click', (ev) => payViaPlatega(ev.currentTarget, 'auto'));
+	</script>
+</body>
+
+</html>

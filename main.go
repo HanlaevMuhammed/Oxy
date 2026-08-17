@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"oxy/bot"
+	"oxy/db"
+	"oxy/vless"
+	"oxy/web"
+	"oxy/wg"
+)
+
+// Config mirrors config.yaml.
+type Config struct {
+	BotToken          string `yaml:"bot_token"`
+	Domain            string `yaml:"domain"`
+	ServerEndpoint    string `yaml:"server_endpoint"`
+	ServerPublicKey   string `yaml:"server_public_key"`
+	SBPPhone          string `yaml:"sbp_phone"`
+	SBPBank           string `yaml:"sbp_bank"`
+	SBPName           string `yaml:"sbp_name"`
+	Support           string `yaml:"support"`
+	CryptoBotToken    string `yaml:"cryptobot_token"`
+	PlategaMerchantID string `yaml:"platega_merchant_id"`
+	PlategaSecret     string `yaml:"platega_secret"`
+	AdminTelegramID   int64  `yaml:"admin_telegram_id"`
+	ListenPort        string `yaml:"listen_port"`
+	TrialChannel      string `yaml:"trial_channel"`
+
+	// VLESS (XRay), alongside WireGuard — see the vless package. vless_uuid
+	// isn't read here: it's only a seed/test client for XRay's own static
+	// config.json (see vless/README.md), not something the Go backend's
+	// runtime needs.
+	XrayEnabled     bool   `yaml:"xray_enabled"`
+	XrayAPIAddr     string `yaml:"xray_api_addr"`
+	VlessPublicHost string `yaml:"vless_public_host"`
+	VlessPort       int    `yaml:"vless_port"`
+	VlessWSPath     string `yaml:"vless_ws_path"`
+	// Reality fields — not currently applied (see vless/README.md); kept so
+	// reviving Reality later doesn't mean re-deriving this config from
+	// scratch. The private key itself never appears here, same as
+	// WireGuard's server private key never appears in this app's config.
+	VlessPublicKey string `yaml:"vless_public_key"`
+	VlessShortID   string `yaml:"vless_short_id"`
+	VlessSNI       string `yaml:"vless_sni"`
+}
+
+func loadConfig(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func main() {
+	cfg, err := loadConfig("config.yaml")
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+
+	database, err := db.Open("oxy.db")
+	if err != nil {
+		log.Fatalf("open database: %v", err)
+	}
+	defer database.Close()
+
+	wgManager := wg.NewManager(wg.Config{
+		Interface:       "wg0",
+		ServerEndpoint:  cfg.ServerEndpoint,
+		ServerPublicKey: cfg.ServerPublicKey,
+		Subnet:          "10.67.0.0/24",
+		DNS:             []string{"1.1.1.1", "8.8.8.8"},
+	})
+
+	if err := wgManager.CheckInterface(); err != nil {
+		log.Printf("warning: wg0 is not ready yet: %v", err)
+	} else {
+		log.Println("wg0 interface detected")
+	}
+
+	// VLESS+Reality is an addition alongside WireGuard, not a replacement,
+	// and is entirely optional — nil vlessManager just means /api/vless
+	// answers 503 instead of being wired up.
+	var vlessManager *vless.Manager
+	if cfg.XrayEnabled {
+		vlessManager, err = vless.NewManager(vless.Config{
+			XrayAPIAddr: cfg.XrayAPIAddr,
+			PublicHost:  cfg.VlessPublicHost,
+			Port:        cfg.VlessPort,
+			WSPath:      cfg.VlessWSPath,
+			SNI:         cfg.VlessSNI,
+			PublicKey:   cfg.VlessPublicKey,
+			ShortID:     cfg.VlessShortID,
+		})
+		if err != nil {
+			log.Printf("warning: vless/xray not available: %v", err)
+			vlessManager = nil
+		} else {
+			log.Println("vless/xray manager initialized")
+		}
+	}
+
+	telegramBot, err := bot.New(bot.Config{
+		Token:             cfg.BotToken,
+		Domain:            cfg.Domain,
+		SBPPhone:          cfg.SBPPhone,
+		SBPBank:           cfg.SBPBank,
+		SBPName:           cfg.SBPName,
+		Support:           cfg.Support,
+		CryptoBotToken:    cfg.CryptoBotToken,
+		PlategaMerchantID: cfg.PlategaMerchantID,
+		PlategaSecret:     cfg.PlategaSecret,
+		AdminTelegramID:   cfg.AdminTelegramID,
+		TrialChannel:      cfg.TrialChannel,
+	}, database, wgManager)
+	if err != nil {
+		log.Fatalf("init bot: %v", err)
+	}
+
+	go telegramBot.Run()
+	log.Println("telegram bot started")
+
+	handler, err := web.NewHandler(database, wgManager, vlessManager, telegramBot, web.Config{
+		Domain:            cfg.Domain,
+		SBPPhone:          cfg.SBPPhone,
+		SBPBank:           cfg.SBPBank,
+		SBPName:           cfg.SBPName,
+		CryptoBotToken:    cfg.CryptoBotToken,
+		PlategaMerchantID: cfg.PlategaMerchantID,
+		PlategaSecret:     cfg.PlategaSecret,
+		BotUsername:       telegramBot.Username(),
+	}, "web/templates")
+	if err != nil {
+		log.Fatalf("init web handler: %v", err)
+	}
+
+	srv := &http.Server{
+		Addr:    ":" + cfg.ListenPort,
+		Handler: handler.Routes(),
+	}
+
+	go func() {
+		log.Printf("web server listening on :%s", cfg.ListenPort)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("web server: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	<-stop
+
+	log.Println("shutting down...")
+
+	telegramBot.Stop()
+
+	if vlessManager != nil {
+		if err := vlessManager.Close(); err != nil {
+			log.Printf("close vless manager: %v", err)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("shutdown error: %v", err)
+	}
+
+	log.Println("goodbye")
+}

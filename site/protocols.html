@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>Протоколы — Oxygen Proxy</title>
+	<meta name="description" content="WireGuard, VLESS и Shadowsocks в Oxygen Proxy: как устроены протоколы и зачем каждый из них нужен.">
+	<meta name="theme-color" content="#000000">
+	<link rel="canonical" href="https://oxyproxy.org/protocols.html">
+    <link rel="icon" type="image/png" href="img/favicon.png">
+
+	<meta property="og:type" content="website">
+	<meta property="og:locale" content="ru_RU">
+	<meta property="og:title" content="Протоколы — Oxygen Proxy">
+	<meta property="og:url" content="https://oxyproxy.org/protocols.html">
+
+	<link rel="stylesheet" href="css/style.css">
+</head>
+
+<body>
+	<header class="nav">
+		<div class="nav-inner">
+			<a class="brand" href="index.html">
+				<img class="brand-mark" src="img/logo.png" alt="Oxygen Proxy">
+				<span class="brand-text">OXYGEN PROXY</span>
+			</a>
+			<nav aria-label="Основная навигация">
+				<ul class="nav-links" id="navLinks">
+					<li><a href="protocols.html" class="active">ПРОТОКОЛЫ</a></li>
+					<li><a href="servers.html">СЕРВЕРЫ</a></li>
+					<li><a href="pricing.html">ТАРИФЫ</a></li>
+					<li><a href="install.html">УСТАНОВКА</a></li>
+					<li><a href="contacts.html">КОНТАКТЫ</a></li>
+				</ul>
+			</nav>
+			<button class="nav-toggle" id="navToggle" aria-label="Открыть меню" aria-expanded="false"
+				aria-controls="navLinks">
+				<span></span><span></span><span></span>
+			</button>
+		</div>
+	</header>
+
+	<main>
+		<div class="page-head">
+			<h1>Протоколы</h1>
+			<p>Мы используем современные протоколы для защиты вашего трафика</p>
+		</div>
+
+		<div class="numbered-list">
+			<section class="numbered-item">
+				<div class="num">01</div>
+				<div class="body">
+					<h2>WireGuard</h2>
+					<p>Современный протокол с минимальной задержкой. Использует Curve25519 для обмена ключами,
+						ChaCha20 для шифрования. Работает на уровне ядра, обеспечивая скорость на уровне обычного
+						соединения.</p>
+				</div>
+			</section>
+
+			<section class="numbered-item">
+				<div class="num">02</div>
+				<div class="body">
+					<h2>VLESS</h2>
+					<p>Бесшумный протокол без идентификации пользователя. Маскирует трафик под обычный HTTPS, не
+						хранит состояние на сервере. Идеален для обхода глубокого анализа трафика.</p>
+				</div>
+			</section>
+
+			<section class="numbered-item">
+				<div class="num">03</div>
+				<div class="body">
+					<h2>Shadowsocks</h2>
+					<p>Лёгковесный прокси-протокол. Шифрует трафик на транспортном уровне. Прост в настройке,
+						эффективен против большинства систем фильтрации.</p>
+				</div>
+			</section>
+		</div>
+	</main>
+
+	<footer class="site-footer">
+		<div class="container footer-inner">
+			<ul class="footer-links">
+				<li><a href="terms.html">Правила пользования</a></li>
+				<li><a href="privacy.html">Политика конфиденциальности</a></li>
+				<li><a href="contacts.html">Контакты</a></li>
+			</ul>
+			<div class="footer-copy">Oxygen Proxy © 2026</div>
+		</div>
+	</footer>
+
+	<script src="js/main.js"></script>
+</body>
+
+</html>

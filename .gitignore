@@ -1,0 +1,38 @@
+# Бинарники
+/oxy
+/oxy-server
+*.exe
+*.bin
+
+# База данных
+*.db
+*.sqlite
+*.sqlite3
+/oxy.db
+
+# Логи
+*.log
+payments.log
+vless.log
+access.log
+error.log
+
+# Конфигурация с секретами (токены, ключи)
+config.yaml
+.env
+*.env
+
+# Системные файлы macOS
+.DS_Store
+
+# Временные файлы
+tmp/
+*.tmp
+*.swp
+
+# Xcode (ios/) — per-developer local state, not project source
+xcuserdata/
+*.xcuserstate
+DerivedData/
+*.xcscmblueprint
+*.xccheckout

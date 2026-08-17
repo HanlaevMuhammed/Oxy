@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<meta http-equiv="Pragma" content="no-cache">
+	<meta http-equiv="Expires" content="0">
+	<title>Oxygen Proxy — Личный кабинет</title>
+	<link rel="icon" type="image/svg+xml"
+		href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23000000'/%3E%3Ctext x='16' y='22' font-family='Helvetica, Arial, sans-serif' font-size='20' font-weight='700' fill='%23ffffff' text-anchor='middle'%3EO%3C/text%3E%3C/svg%3E">
+	<style>
+		:root {
+			--bg: #000000;
+			--card: #0a0a0a;
+			--border: #333333;
+			--text: #ffffff;
+			--muted: #888888;
+			--danger: #888888;
+			--code-bg: #050505;
+			--font-heading: "Helvetica Neue", Helvetica, Arial, sans-serif;
+			--font-mono: "SF Mono", "SFMono-Regular", ui-monospace, Menlo, Consolas, monospace;
+		}
+
+		* {
+			box-sizing: border-box;
+		}
+
+		html,
+		body {
+			height: 100%;
+		}
+
+		body {
+			margin: 0;
+			display: flex;
+			flex-direction: column;
+			min-height: 100vh;
+			background: var(--bg);
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			line-height: 1.5;
+		}
+
+		.page {
+			width: 100%;
+			max-width: 640px;
+			margin: 0 auto;
+			padding: 0 20px;
+			display: flex;
+			flex-direction: column;
+			flex: 1;
+		}
+
+		.top {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			padding: 20px 0 16px;
+		}
+
+		.brand {
+			display: flex;
+			align-items: center;
+			gap: 8px;
+		}
+
+		.brand-mark {
+			width: 28px;
+			height: 28px;
+			object-fit: contain;
+			display: block;
+		}
+
+		.brand-text {
+			font-family: var(--font-heading);
+			font-size: 13px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+		}
+
+		main {
+			flex: 1;
+			display: flex;
+			flex-direction: column;
+			gap: 12px;
+			padding-bottom: 24px;
+		}
+
+		.card {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 16px;
+		}
+
+		.status-row {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			flex-wrap: wrap;
+			gap: 12px;
+		}
+
+		.dot {
+			color: var(--text);
+			font-size: 10px;
+		}
+
+		.badge {
+			display: inline-flex;
+			align-items: center;
+			gap: 8px;
+			font-family: var(--font-heading);
+			font-size: 12.5px;
+			font-weight: 700;
+			letter-spacing: 0.04em;
+			text-transform: uppercase;
+		}
+
+		.meta {
+			color: var(--muted);
+			font-family: var(--font-mono);
+			font-size: 12.5px;
+			margin-top: 4px;
+		}
+
+		.toggle-group {
+			display: flex;
+			align-items: center;
+			gap: 10px;
+			flex-shrink: 0;
+		}
+
+		.toggle-label {
+			font-family: var(--font-heading);
+			font-size: 11.5px;
+			color: var(--muted);
+			text-align: right;
+			line-height: 1.3;
+		}
+
+		.switch {
+			position: relative;
+			display: inline-block;
+			width: 40px;
+			height: 22px;
+			flex-shrink: 0;
+		}
+
+		.switch input {
+			opacity: 0;
+			width: 0;
+			height: 0;
+		}
+
+		.slider {
+			position: absolute;
+			cursor: pointer;
+			inset: 0;
+			background: var(--border);
+			border-radius: 0;
+			transition: background 0.15s ease;
+		}
+
+		.slider::before {
+			content: "";
+			position: absolute;
+			height: 16px;
+			width: 16px;
+			left: 3px;
+			top: 3px;
+			background: var(--muted);
+			border-radius: 0;
+			transition: transform 0.15s ease, background 0.15s ease;
+		}
+
+		.switch input:checked+.slider {
+			background: var(--text);
+		}
+
+		.switch input:checked+.slider::before {
+			transform: translateX(17px);
+			background: var(--bg);
+		}
+
+		.btn-row {
+			display: flex;
+			flex-direction: column;
+			gap: 10px;
+		}
+
+		.btn {
+			display: inline-flex;
+			align-items: center;
+			justify-content: center;
+			width: 100%;
+			padding: 13px 16px;
+			border-radius: 0;
+			border: 1px solid var(--text);
+			background: transparent;
+			color: var(--text);
+			font-family: var(--font-heading);
+			font-size: 14px;
+			font-weight: 700;
+			cursor: pointer;
+			text-decoration: none;
+			transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+		}
+
+		.btn:hover {
+			background: var(--text);
+			color: var(--bg);
+		}
+
+		.btn.filled {
+			background: var(--text);
+			color: var(--bg);
+		}
+
+		.btn.filled:hover {
+			background: transparent;
+			color: var(--text);
+		}
+
+		.features {
+			display: grid;
+			grid-template-columns: repeat(3, 1fr);
+			gap: 10px;
+		}
+
+		.feature {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-radius: 0;
+			padding: 14px 10px;
+			text-align: center;
+		}
+
+		.feature .f-title {
+			font-family: var(--font-heading);
+			font-size: 12px;
+			font-weight: 700;
+			color: var(--text);
+		}
+
+		.feature .f-desc {
+			font-size: 11px;
+			color: var(--muted);
+			margin-top: 3px;
+			line-height: 1.4;
+		}
+
+		.card-title {
+			font-family: var(--font-heading);
+			font-size: 12.5px;
+			font-weight: 700;
+			color: var(--muted);
+			text-transform: uppercase;
+			letter-spacing: 0.05em;
+			margin-bottom: 12px;
+		}
+
+		.server-list {
+			display: flex;
+			flex-direction: column;
+			gap: 8px;
+		}
+
+		.server-row {
+			display: flex;
+			align-items: center;
+			justify-content: space-between;
+			gap: 10px;
+			padding: 6px 0;
+			font-size: 13.5px;
+		}
+
+		.server-row .location {
+			display: flex;
+			align-items: center;
+			gap: 10px;
+			color: var(--text);
+		}
+
+		.server-row .flag {
+			font-size: 16px;
+		}
+
+		.server-row .status {
+			font-family: var(--font-mono);
+			font-size: 12px;
+			color: var(--muted);
+			text-transform: uppercase;
+			letter-spacing: 0.04em;
+		}
+
+		footer.site {
+			padding: 16px 0 20px;
+			border-top: 1px solid var(--border);
+			text-align: center;
+			color: var(--muted);
+			font-size: 12px;
+			font-family: var(--font-mono);
+		}
+
+		footer.site a {
+			color: var(--muted);
+			text-decoration: none;
+		}
+
+		footer.site a:hover {
+			color: var(--text);
+		}
+
+		#toast {
+			position: fixed;
+			left: 50%;
+			bottom: 20px;
+			transform: translateX(-50%) translateY(10px);
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-left: 3px solid var(--text);
+			color: var(--text);
+			padding: 12px 16px;
+			border-radius: 0;
+			font-family: var(--font-mono);
+			font-size: 13px;
+			opacity: 0;
+			pointer-events: none;
+			transition: opacity 0.2s ease, transform 0.2s ease;
+			max-width: calc(100% - 40px);
+			z-index: 50;
+		}
+
+		#toast.show {
+			opacity: 1;
+			transform: translateX(-50%) translateY(0);
+		}
+
+		#toast.error {
+			border-left-color: var(--danger);
+			font-weight: 700;
+		}
+	</style>
+</head>
+
+<body>
+	<div class="page">
+		<header class="top">
+			<div class="brand">
+				<img class="brand-mark" src="/img/logo.png" alt="Oxygen Proxy">
+				<span class="brand-text">OXYGEN PROXY</span>
+			</div>
+		</header>
+
+		<main>
+			<div class="card">
+				<div class="status-row">
+					<div>
+						<div class="badge"><span class="dot">●</span>Активна</div>
+						<div class="meta">Осталось {{.DaysLeft}} дн. · до {{.ExpiresAt}}</div>
+					</div>
+					<div class="toggle-group">
+						<div class="toggle-label">Автопродление</div>
+						<label class="switch">
+							<input type="checkbox" id="autoRenewToggle" {{if .AutoRenew}}checked{{end}}>
+							<span class="slider"></span>
+						</label>
+					</div>
+				</div>
+			</div>
+
+			<div class="btn-row">
+				<a class="btn filled" href="/lk/{{.Token}}/tariffs">Купить подписку</a>
+				<a class="btn" href="/lk/{{.Token}}/config">Мой конфиг</a>
+			</div>
+
+			<div class="features">
+				<div class="feature">
+					<div class="f-title">Быстро</div>
+					<div class="f-desc">Без просадки скорости</div>
+				</div>
+				<div class="feature">
+					<div class="f-title">Безопасно</div>
+					<div class="f-desc">Шифрование WireGuard</div>
+				</div>
+				<div class="feature">
+					<div class="f-title">24/7</div>
+					<div class="f-desc">Всегда на связи</div>
+				</div>
+			</div>
+
+			<div class="card">
+				<div class="card-title">Серверы</div>
+				<div class="server-list">
+					<div class="server-row">
+						<span class="location"><span class="flag">🇳🇱</span>Нидерланды, Амстердам</span>
+						<span class="status">Online</span>
+					</div>
+					<div class="server-row">
+						<span class="location"><span class="flag">🇩🇪</span>Германия, Берлин</span>
+						<span class="status">Online</span>
+					</div>
+					<div class="server-row">
+						<span class="location"><span class="flag">🇫🇮</span>Финляндия, Хельсинки</span>
+						<span class="status">Online</span>
+					</div>
+					<div class="server-row">
+						<span class="location"><span class="flag">🇨🇭</span>Швейцария, Цюрих</span>
+						<span class="status">Online</span>
+					</div>
+				</div>
+			</div>
+		</main>
+
+		<footer class="site">Oxygen Proxy · 2026 · <a href="https://t.me/oxyproxytg">Channel</a></footer>
+	</div>
+
+	<div id="toast"></div>
+
+	<script>
+		const TOKEN = {{.Token }};
+		const toast = document.getElementById('toast');
+
+		function showToast(text, isError) {
+			toast.textContent = text;
+			toast.classList.toggle('error', Boolean(isError));
+			toast.classList.add('show');
+			setTimeout(() => toast.classList.remove('show'), 2500);
+		}
+
+		document.getElementById('autoRenewToggle').addEventListener('change', async (ev) => {
+			const enabled = ev.target.checked;
+			try {
+				const res = await fetch('/api/autorenew', {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ token: TOKEN, enabled: enabled })
+				});
+				const data = await res.json();
+				if (data.status !== 'ok') throw new Error('bad status');
+				showToast(enabled ? 'Автопродление включено' : 'Автопродление выключено');
+			} catch (e) {
+				ev.target.checked = !enabled;
+				showToast('Не удалось изменить настройку', true);
+			}
+		});
+	</script>
+</body>
+
+</html>
