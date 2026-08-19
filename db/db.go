@@ -52,7 +52,7 @@ func (u *User) DaysLeft() int {
 	if d < 0 {
 		return 0
 	}
-	return d + 1
+	return d
 }
 
 // TokenValid reports whether the user's current access token is still
