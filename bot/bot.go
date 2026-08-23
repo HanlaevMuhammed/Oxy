@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -14,9 +16,11 @@ import (
 	"oxy/wg"
 )
 
-// strconv and strings are only needed by the bot-side payment flow below,
-// which is currently disabled (see handleSubscribe) — re-add them if that
-// flow is ever re-enabled.
+// referralBonusDays is credited to a referrer's subscription (see
+// db.CreditReferral) once one of their referrals completes: subscribes to
+// the trial channel and starts the bot (see handleStart's trial-grant
+// branch, referral parsing in parseReferralArg).
+const referralBonusDays = 10
 
 // socks5ProxyAddr is the local SOCKS5 proxy the bot uses to reach the
 // Telegram Bot API (api.telegram.org is blocked without it from the ENTRY
@@ -121,8 +125,10 @@ func (b *Bot) handleCommand(msg *tgbotapi.Message) {
 		b.handleTerms(msg)
 	case "instruction":
 		b.handleInstruction(msg)
+	case "referral":
+		b.handleReferral(msg.From.ID, msg.Chat.ID)
 	default:
-		b.send(msg.Chat.ID, "🤔 Неизвестная команда.\n\nДоступно: /start, /subscribe, /status, /privacy, /terms, /instruction")
+		b.send(msg.Chat.ID, "🤔 Неизвестная команда.\n\nДоступно: /start, /subscribe, /status, /privacy, /terms, /instruction, /referral")
 	}
 }
 
@@ -157,6 +163,17 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			return
 		}
 		token = user.Token
+
+		// Recorded now, before this user has done anything referral-worthy,
+		// so it's in place by the time a later /start reaches the
+		// trial-grant branch below and can credit the referrer. Self-
+		// referral (a ref_ link pointing at your own ID) is silently
+		// ignored rather than stored.
+		if refID, ok := parseReferralArg(payArg); ok && refID != telegramID {
+			if err := b.db.SetReferredBy(telegramID, strconv.FormatInt(refID, 10)); err != nil {
+				log.Printf("bot: set referred_by for %d: %v", telegramID, err)
+			}
+		}
 
 		b.sendTrialOffer(chatID)
 	} else {
@@ -200,6 +217,24 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 				user.TrialUsed = true
 				user.ExpiresAt = trialExpiresAt
 
+				// This is the one point where "referred, subscribed to the
+				// channel, started the bot" is all simultaneously true for
+				// the first time — piggybacking on the trial grant's own
+				// one-time gate (guarded above by !user.TrialUsed) means the
+				// referrer can't be credited twice for the same referral.
+				if user.ReferredBy != "" {
+					if referrerID, err := strconv.ParseInt(user.ReferredBy, 10, 64); err != nil {
+						log.Printf("bot: parse referred_by %q for %d: %v", user.ReferredBy, telegramID, err)
+					} else if err := b.db.CreditReferral(referrerID, referralBonusDays); err != nil {
+						log.Printf("bot: credit referral for %d (referrer %d): %v", telegramID, referrerID, err)
+					} else {
+						b.send(referrerID, fmt.Sprintf(
+							"🎁 Ваш реферал подписался на канал и запустил бота — начислено +%d дней подписки!",
+							referralBonusDays,
+						))
+					}
+				}
+
 				b.send(chatID, fmt.Sprintf(
 					"🎉 Вам активирован бесплатный пробный период на 3 дня! Подписка активна до %s (МСК).",
 					trialExpiresAt.Format("02.01.2006 15:04"),
@@ -228,6 +263,9 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			tgbotapi.NewInlineKeyboardButtonData("📊 Статус", "status"),
 			tgbotapi.NewInlineKeyboardButtonData("❓ Помощь", "help"),
 		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🎁 Реферальная программа", "referral"),
+		),
 	)
 
 	reply := tgbotapi.NewMessage(chatID, text)
@@ -241,6 +279,80 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 	// сообщение с редиректом, а не открываем выбор способа оплаты.
 	if payArg == "pay" {
 		b.handleSubscribe(telegramID, chatID)
+	}
+}
+
+// parseReferralArg extracts the referrer's Telegram ID from a deep-link
+// argument of the form "ref_<telegram_id>" (see handleReferral's link),
+// e.g. from https://t.me/oxy_proxybot?start=ref_123456789.
+func parseReferralArg(payArg string) (referrerID int64, ok bool) {
+	rest, found := strings.CutPrefix(payArg, "ref_")
+	if !found {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return id, true
+}
+
+// referralLink returns telegramID's own referral deep link. Opening it
+// starts a chat with the bot with a ref_<telegram_id> deep-link argument
+// pre-filled (see parseReferralArg), which is how a brand-new account gets
+// attributed to whoever referred them.
+//
+// Always derived from b.Username() (in turn b.api.Self.UserName, populated
+// by a real getMe call when the bot starts — see tgbotapi.NewBotAPIWithClient)
+// rather than any hardcoded string, so the link is correct for whichever
+// bot account the configured token actually belongs to.
+func (b *Bot) referralLink(telegramID int64) string {
+	return fmt.Sprintf("https://t.me/%s?start=ref_%d", b.Username(), telegramID)
+}
+
+// handleReferral takes telegramID/chatID directly, not *tgbotapi.Message —
+// same reason as handleStart/handleStatus/handleSubscribe: the "🎁
+// Реферальная программа" button on /start triggers this from a callback,
+// which has no real incoming message of the user's own to pass along.
+func (b *Bot) handleReferral(telegramID, chatID int64) {
+	user, err := b.db.GetByTelegramID(telegramID)
+	if err != nil {
+		log.Printf("bot: get user %d: %v", telegramID, err)
+		b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
+		return
+	}
+	if user == nil {
+		// A referral link only makes sense once the account exists — same
+		// as the cabinet link (see handleStart).
+		b.send(chatID, "Сначала запустите бота командой /start.")
+		return
+	}
+
+	link := b.referralLink(telegramID)
+	text := fmt.Sprintf(
+		"🎁 *Реферальная программа*\n\n"+
+			"За каждого друга, который перейдёт по вашей ссылке, подпишется на канал и запустит бота, вы получаете "+
+			"+%d дней подписки.\n\n"+
+			"Ваша ссылка:\n%s\n\n"+
+			"Заработано дней: %d",
+		referralBonusDays, link, user.ReferralEarnedDays,
+	)
+
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonURL("Условия", fmt.Sprintf("%s/referral", b.cfg.Domain)),
+			tgbotapi.NewInlineKeyboardButtonData("Моя ссылка", "copy_ref"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
+		),
+	)
+
+	reply := tgbotapi.NewMessage(chatID, text)
+	reply.ParseMode = tgbotapi.ModeMarkdown
+	reply.ReplyMarkup = keyboard
+	if _, err := b.api.Send(reply); err != nil {
+		log.Printf("bot: send referral message: %v", err)
 	}
 }
 
@@ -461,6 +573,7 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 				"/subscribe — подписка\n"+
 				"/status — статус\n"+
 				"/instruction — инструкция по установке\n"+
+				"/referral — реферальная программа\n"+
 				"/privacy — политика конфиденциальности\n"+
 				"/terms — пользовательское соглашение")
 		reply.ReplyMarkup = keyboard
@@ -471,6 +584,16 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		b.handleStatus(cb.From.ID, cb.Message.Chat.ID)
 	case "start":
 		b.handleStart(cb.From.ID, cb.Message.Chat.ID, "")
+	case "referral":
+		b.handleReferral(cb.From.ID, cb.Message.Chat.ID)
+	case "copy_ref":
+		// There's no real "copy to clipboard" action a bot can trigger on
+		// the user's device — this library predates Bot API 8.0's
+		// copy_text button. Sending the link back wrapped in backticks is
+		// the practical equivalent: every Telegram client renders inline
+		// code as tap-to-copy.
+		link := b.referralLink(cb.From.ID)
+		b.sendMarkdown(cb.Message.Chat.ID, fmt.Sprintf("📋 Ваша реферальная ссылка:\n\n`%s`", link))
 	// Payment moved to the personal cabinet — these callbacks (and the
 	// functions/parsers they call) are kept commented out, not deleted, in
 	// case the bot-side payment flow is needed again.

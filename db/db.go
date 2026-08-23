@@ -34,6 +34,8 @@ type User struct {
 	SubscriptionID            string
 	SubscriptionLastChargedAt time.Time
 	VlessUUID                 string
+	ReferredBy                string
+	ReferralEarnedDays        int
 	ExpiresAt                 time.Time
 	CreatedAt                 time.Time
 }
@@ -111,6 +113,8 @@ CREATE TABLE IF NOT EXISTS users (
 	subscription_id TEXT,
 	subscription_last_charged_at DATETIME,
 	vless_uuid TEXT,
+	referred_by TEXT,
+	referral_earned_days INTEGER NOT NULL DEFAULT 0,
 	token_created_at DATETIME,
 	token_used_at DATETIME,
 	expires_at DATETIME,
@@ -141,6 +145,8 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 		{"vless_uuid", "TEXT"},
 		{"token_created_at", "DATETIME"},
 		{"token_used_at", "DATETIME"},
+		{"referred_by", "TEXT"},
+		{"referral_earned_days", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range columns {
 		_, err := d.conn.Exec(fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", c.name, c.definition))
@@ -217,16 +223,17 @@ func (d *DB) MarkTokenUsed(telegramID int64) error {
 	return err
 }
 
-const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, token_created_at, token_used_at, expires_at, created_at`
+const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, token_created_at, token_used_at, expires_at, created_at`
 
 func scanUser(row *sql.Row) (*User, error) {
 	var u User
-	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID sql.NullString
-	var autoRenew, trialUsed int64
+	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
+	var autoRenew, trialUsed, referralEarnedDays int64
 	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
 
 	err := row.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
-		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
+		&tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -243,6 +250,8 @@ func scanUser(row *sql.Row) (*User, error) {
 	u.TrialUsed = trialUsed != 0
 	u.SubscriptionID = subscriptionID.String
 	u.VlessUUID = vlessUUID.String
+	u.ReferredBy = referredBy.String
+	u.ReferralEarnedDays = int(referralEarnedDays)
 	if subscriptionLastChargedAt.Valid {
 		u.SubscriptionLastChargedAt = subscriptionLastChargedAt.Time
 	}
@@ -392,6 +401,60 @@ func (d *DB) SetVlessUUID(telegramID int64, vlessUUID string) error {
 		vlessUUID, telegramID,
 	)
 	return err
+}
+
+// SetReferredBy records which existing user's referral link brought in a
+// brand-new account, if any — see bot.handleStart's ref_<telegram_id> deep
+// link parsing. Only ever takes effect once: a no-op if the user already
+// has a referrer recorded, so a later /start (e.g. with a different or
+// malformed ref_ argument) can't silently reassign who gets credited.
+func (d *DB) SetReferredBy(telegramID int64, referrerTelegramID string) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET referred_by = ? WHERE telegram_id = ? AND (referred_by IS NULL OR referred_by = '')`,
+		referrerTelegramID, telegramID,
+	)
+	return err
+}
+
+// CreditReferral adds days to referrerTelegramID's subscription and counts
+// them toward referral_earned_days, when one of their referrals completes
+// (channel subscription + bot start — see bot.handleStart's trial-grant
+// branch, the only place this is called from). Extends whichever is later,
+// the referrer's current expiry (if their subscription is still active) or
+// now, so credited days are never lost by landing during an active
+// subscription, nor backdated if it had already lapsed. A no-op, not an
+// error, if referrerTelegramID doesn't match any user — e.g. a fabricated
+// ref_ argument that was never a real account.
+func (d *DB) CreditReferral(referrerTelegramID int64, days int) error {
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var expiresAt sql.NullTime
+	row := tx.QueryRow(`SELECT expires_at FROM users WHERE telegram_id = ?`, referrerTelegramID)
+	if err := row.Scan(&expiresAt); err != nil {
+		if err == sql.ErrNoRows {
+			return nil
+		}
+		return err
+	}
+
+	base := time.Now()
+	if expiresAt.Valid && expiresAt.Time.After(base) {
+		base = expiresAt.Time
+	}
+	newExpiry := base.Add(time.Duration(days) * 24 * time.Hour)
+
+	if _, err := tx.Exec(
+		`UPDATE users SET expires_at = ?, referral_earned_days = referral_earned_days + ? WHERE telegram_id = ?`,
+		newExpiry, days, referrerTelegramID,
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // DeletePeer clears the stored WireGuard peer material for a user without

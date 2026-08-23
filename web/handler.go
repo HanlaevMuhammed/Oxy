@@ -154,6 +154,7 @@ func (h *Handler) Routes() chi.Router {
 
 	r.Get("/privacy", h.privacyPage)
 	r.Get("/instruction", h.instructionPage)
+	r.Get("/referral", h.referralPage)
 
 	r.Post("/api/rotate", h.rotate)
 	r.Get("/api/config", h.apiConfig)
@@ -414,6 +415,19 @@ type instructionView struct {
 
 func (h *Handler) instructionPage(w http.ResponseWriter, r *http.Request) {
 	renderHTML(w, h.templates, "instruction.html", instructionView{BotUsername: h.cfg.BotUsername})
+}
+
+type referralView struct {
+	BotUsername string
+}
+
+// referralPage serves /referral — the terms of the referral program, linked
+// from the bot's "Условия" button (see bot.handleReferral). A static page,
+// not tied to any user token: it explains the program in general, it
+// doesn't show a specific user's own link or earned days (that's what
+// /referral in the bot itself, and its "Моя ссылка" button, are for).
+func (h *Handler) referralPage(w http.ResponseWriter, r *http.Request) {
+	renderHTML(w, h.templates, "referral.html", referralView{BotUsername: h.cfg.BotUsername})
 }
 
 // rotate handles POST /api/rotate: it removes the caller's current
