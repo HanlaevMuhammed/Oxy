@@ -17,6 +17,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -252,4 +253,56 @@ func (m *Manager) rollbackToOldUUID(ctx context.Context, telegramID int64, oldUU
 		return
 	}
 	m.logger.Printf("rotate config: rolled back to old uuid for telegram_id=%d after failed rotation", telegramID)
+}
+
+// SyncUsers re-registers every user with a stored VlessUUID against
+// XRay's gRPC API. This is necessary because XRay keeps its VLESS client
+// list only in memory — AddUser/RotateConfig never touch its on-disk
+// config.json, so any XRay restart (crash, manual, automatic) reloads
+// that static file, which has only the seed/test clients, and silently
+// drops every real user. Without this, a user's link keeps looking
+// correct (right host, right UUID) and simply stops working, with
+// nothing wrong visible anywhere except XRay's own logs ("invalid
+// request user id").
+//
+// Safe to call repeatedly, e.g. on a timer rather than only at startup —
+// XRay can restart at any point while oxy keeps running, not just the
+// other way around. Re-adding an already-registered UUID is expected to
+// happen on most calls (most users didn't just get dropped) and is not
+// treated as a failure: XRay's validator rejects a duplicate email with
+// an "already exists" error (confirmed against xray-core's own source,
+// proxy/vless/validator.go — Add is not silently idempotent), which this
+// specifically detects and counts separately from real failures.
+//
+// Errors for individual users are logged and skipped, not returned — one
+// bad row, or XRay being briefly unreachable, must not stop the rest of
+// the batch, and a caller running this on a timer has no single error to
+// usefully act on anyway. The returned error only reflects being unable
+// to even list provisioned users from the database.
+func (m *Manager) SyncUsers(database *db.DB) error {
+	users, err := database.VlessProvisionedUsers()
+	if err != nil {
+		return fmt.Errorf("load provisioned users: %w", err)
+	}
+
+	var added, alreadyRegistered, failed int
+	for _, u := range users {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		err := m.AddUser(ctx, u.VlessUUID, u.TelegramID)
+		cancel()
+
+		switch {
+		case err == nil:
+			added++
+		case strings.Contains(strings.ToLower(err.Error()), "already exists"):
+			alreadyRegistered++
+		default:
+			failed++
+			m.logger.Printf("sync users: add telegram_id=%d uuid=%s: %v", u.TelegramID, u.VlessUUID, err)
+		}
+	}
+
+	m.logger.Printf("sync users: %d re-registered, %d already registered, %d failed (of %d total)",
+		added, alreadyRegistered, failed, len(users))
+	return nil
 }

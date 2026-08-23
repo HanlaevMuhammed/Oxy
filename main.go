@@ -114,6 +114,20 @@ func main() {
 		}
 	}
 
+	// XRay keeps its VLESS client list only in memory — a restart (crash,
+	// manual, automatic) reloads its static config.json, which has only
+	// the seed/test clients, and silently drops every real user
+	// AddUser/RotateConfig ever added, even though their stored link keeps
+	// looking correct. Run once immediately, then on a timer: XRay can
+	// restart at any point while oxy keeps running, not just the other
+	// way around, so a startup-only sync wouldn't cover that case.
+	var stopVlessSync context.CancelFunc
+	if vlessManager != nil {
+		syncCtx, cancel := context.WithCancel(context.Background())
+		stopVlessSync = cancel
+		go runVlessSync(syncCtx, vlessManager, database)
+	}
+
 	telegramBot, err := bot.New(bot.Config{
 		Token:             cfg.BotToken,
 		Domain:            cfg.Domain,
@@ -168,6 +182,10 @@ func main() {
 
 	telegramBot.Stop()
 
+	if stopVlessSync != nil {
+		stopVlessSync()
+	}
+
 	if vlessManager != nil {
 		if err := vlessManager.Close(); err != nil {
 			log.Printf("close vless manager: %v", err)
@@ -182,4 +200,32 @@ func main() {
 	}
 
 	log.Println("goodbye")
+}
+
+// runVlessSync re-registers every provisioned VLESS user with XRay, once
+// immediately and then on a timer, until ctx is cancelled. See
+// vless.Manager.SyncUsers for why this must run on a timer and not just at
+// oxy's own startup: XRay can restart independently of oxy.
+func runVlessSync(ctx context.Context, vlessManager *vless.Manager, database *db.DB) {
+	const syncInterval = 5 * time.Minute
+
+	sync := func() {
+		if err := vlessManager.SyncUsers(database); err != nil {
+			log.Printf("warning: vless sync failed: %v", err)
+		}
+	}
+
+	sync()
+
+	ticker := time.NewTicker(syncInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sync()
+		}
+	}
 }

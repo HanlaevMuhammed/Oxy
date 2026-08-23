@@ -466,3 +466,35 @@ func (d *DB) UsedIPs() (map[string]bool, error) {
 	}
 	return used, rows.Err()
 }
+
+// VlessUser is a minimal (telegram_id, vless_uuid) pair — everything
+// vless.Manager.SyncUsers needs to re-register a provisioned user with
+// XRay, without pulling the full User row it doesn't use.
+type VlessUser struct {
+	TelegramID int64
+	VlessUUID  string
+}
+
+// VlessProvisionedUsers returns every user who currently has a VLESS
+// UUID. Used by vless.Manager.SyncUsers to re-add everyone to XRay after
+// a restart, since XRay keeps its VLESS client list only in memory —
+// AddUser/RotateConfig never touch its on-disk config.json, so a restart
+// silently drops every real user it added, leaving only config.json's
+// seed/test clients.
+func (d *DB) VlessProvisionedUsers() ([]VlessUser, error) {
+	rows, err := d.conn.Query(`SELECT telegram_id, vless_uuid FROM users WHERE vless_uuid IS NOT NULL AND vless_uuid != ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []VlessUser
+	for rows.Next() {
+		var u VlessUser
+		if err := rows.Scan(&u.TelegramID, &u.VlessUUID); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
