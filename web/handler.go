@@ -153,6 +153,7 @@ func (h *Handler) Routes() chi.Router {
 	})
 
 	r.Get("/privacy", h.privacyPage)
+	r.Get("/instruction", h.instructionPage)
 
 	r.Post("/api/rotate", h.rotate)
 	r.Get("/api/config", h.apiConfig)
@@ -405,6 +406,14 @@ func (h *Handler) configPage(w http.ResponseWriter, r *http.Request) {
 // privacyPage serves /privacy — a static page, not tied to any user token.
 func (h *Handler) privacyPage(w http.ResponseWriter, r *http.Request) {
 	renderHTML(w, h.templates, "privacy.html", nil)
+}
+
+type instructionView struct {
+	BotUsername string
+}
+
+func (h *Handler) instructionPage(w http.ResponseWriter, r *http.Request) {
+	renderHTML(w, h.templates, "instruction.html", instructionView{BotUsername: h.cfg.BotUsername})
 }
 
 // rotate handles POST /api/rotate: it removes the caller's current
