@@ -49,6 +49,11 @@ type Notifier interface {
 	// confirms, asking the user whether they'd like to switch to Platega
 	// recurring billing for future renewals.
 	OfferAutoRenew(userID int64, months int) error
+
+	// NotifyReferralBonus tells telegramID (a referrer) that days days were
+	// just credited to their subscription — see
+	// db.CreditReferralForPayment, called from afterPaymentActivation.
+	NotifyReferralBonus(telegramID int64, days int) error
 }
 
 // subscriptionChargeCooldown guards against double-crediting a recurring
@@ -139,6 +144,30 @@ func (h *Handler) notifyActivation(userID int64, amount, months int, ref string)
 	if err := h.notifier.SendActivationNotification(userID, amount, months, ref, user.ExpiresAt); err != nil {
 		log.Printf("web: send activation notification to %d: %v", userID, err)
 	}
+}
+
+// afterPaymentActivation runs everything that happens once a payment has
+// just been credited to userID's subscription — logging, the one-time
+// referral payment bonus, and the Telegram activation notification. Called
+// from every payment-success path (manual SBP check, CryptoBot webhook,
+// Platega webhook, Platega recurring charge) right after
+// payment.ActivateSubscription succeeds, so a first payment is credited
+// regardless of which rail it came in on. Referral credit runs before the
+// activation notification so a referred user's own bonus days are already
+// reflected in the expiry date that notification reports.
+func (h *Handler) afterPaymentActivation(userID int64, amount, months int, ref string) {
+	h.logPayment(userID, amount, months, ref, "success")
+
+	referrerID, credited, err := h.db.CreditReferralForPayment(userID)
+	if err != nil {
+		log.Printf("web: credit referral for payment by %d: %v", userID, err)
+	} else if credited && h.notifier != nil {
+		if err := h.notifier.NotifyReferralBonus(referrerID, db.ReferralReferrerBonusDays); err != nil {
+			log.Printf("web: notify referral bonus to %d: %v", referrerID, err)
+		}
+	}
+
+	h.notifyActivation(userID, amount, months, ref)
 }
 
 // Routes returns the chi router with every endpoint mounted.
@@ -632,7 +661,7 @@ func (h *Handler) subscription(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	links := []string{"#@oxy_proxybot", link}
+	links := []string{link}
 	encoded := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -1072,8 +1101,7 @@ func (h *Handler) checkPayment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.logPayment(user.TelegramID, int(body.Amount), months, ref, "success")
-	h.notifyActivation(user.TelegramID, int(body.Amount), months, ref)
+	h.afterPaymentActivation(user.TelegramID, int(body.Amount), months, ref)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -1114,8 +1142,7 @@ func (h *Handler) cryptoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.logPayment(userID, amount, months, ref, "success")
-	h.notifyActivation(userID, amount, months, ref)
+	h.afterPaymentActivation(userID, amount, months, ref)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -1274,8 +1301,7 @@ func (h *Handler) plategaWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.logPayment(telegramID, int(update.Amount), months, ref, "success")
-	h.notifyActivation(telegramID, int(update.Amount), months, ref)
+	h.afterPaymentActivation(telegramID, int(update.Amount), months, ref)
 	h.offerAutoRenewIfNew(telegramID, months)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -1353,8 +1379,7 @@ func (h *Handler) handlePlategaSubscriptionCharge(w http.ResponseWriter, subscri
 		log.Printf("web: mark subscription %s charged: %v", subscriptionID, err)
 	}
 
-	h.logPayment(user.TelegramID, int(amount), payment.IntervalMonth, ref, "success")
-	h.notifyActivation(user.TelegramID, int(amount), payment.IntervalMonth, ref)
+	h.afterPaymentActivation(user.TelegramID, int(amount), payment.IntervalMonth, ref)
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 

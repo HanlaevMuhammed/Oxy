@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ type User struct {
 	VlessUUID                 string
 	ReferredBy                string
 	ReferralEarnedDays        int
+	ReferralPaymentCredited   bool
 	ExpiresAt                 time.Time
 	CreatedAt                 time.Time
 }
@@ -115,6 +117,7 @@ CREATE TABLE IF NOT EXISTS users (
 	vless_uuid TEXT,
 	referred_by TEXT,
 	referral_earned_days INTEGER NOT NULL DEFAULT 0,
+	referral_payment_credited INTEGER NOT NULL DEFAULT 0,
 	token_created_at DATETIME,
 	token_used_at DATETIME,
 	expires_at DATETIME,
@@ -147,6 +150,7 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 		{"token_used_at", "DATETIME"},
 		{"referred_by", "TEXT"},
 		{"referral_earned_days", "INTEGER NOT NULL DEFAULT 0"},
+		{"referral_payment_credited", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range columns {
 		_, err := d.conn.Exec(fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", c.name, c.definition))
@@ -223,17 +227,17 @@ func (d *DB) MarkTokenUsed(telegramID int64) error {
 	return err
 }
 
-const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, token_created_at, token_used_at, expires_at, created_at`
+const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, referral_payment_credited, token_created_at, token_used_at, expires_at, created_at`
 
 func scanUser(row *sql.Row) (*User, error) {
 	var u User
 	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
-	var autoRenew, trialUsed, referralEarnedDays int64
+	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited int64
 	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
 
 	err := row.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
 		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
-		&tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+		&referralPaymentCredited, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -252,6 +256,7 @@ func scanUser(row *sql.Row) (*User, error) {
 	u.VlessUUID = vlessUUID.String
 	u.ReferredBy = referredBy.String
 	u.ReferralEarnedDays = int(referralEarnedDays)
+	u.ReferralPaymentCredited = referralPaymentCredited != 0
 	if subscriptionLastChargedAt.Valid {
 		u.SubscriptionLastChargedAt = subscriptionLastChargedAt.Time
 	}
@@ -416,24 +421,24 @@ func (d *DB) SetReferredBy(telegramID int64, referrerTelegramID string) error {
 	return err
 }
 
-// CreditReferral adds days to referrerTelegramID's subscription and counts
-// them toward referral_earned_days, when one of their referrals completes
-// (channel subscription + bot start — see bot.handleStart's trial-grant
-// branch, the only place this is called from). Extends whichever is later,
-// the referrer's current expiry (if their subscription is still active) or
-// now, so credited days are never lost by landing during an active
-// subscription, nor backdated if it had already lapsed. A no-op, not an
-// error, if referrerTelegramID doesn't match any user — e.g. a fabricated
-// ref_ argument that was never a real account.
-func (d *DB) CreditReferral(referrerTelegramID int64, days int) error {
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+// Referral payment bonus amounts — credited once per referred user, on
+// their first real payment (see CreditReferralForPayment). Exported so
+// bot.go's /referral message can describe the actual numbers instead of
+// duplicating them as separate literals.
+const (
+	ReferralReferrerBonusDays = 30
+	ReferralUserBonusDays     = 15
+)
 
+// extendExpiryTx adds days to telegramID's subscription within tx, from
+// whichever is later: their current expiry (if still active) or now — so
+// credited days are never lost by landing during an active subscription,
+// nor backdated if it had already lapsed. A no-op, not an error, if
+// telegramID doesn't match any user (e.g. a fabricated ref_ argument that
+// was never a real account).
+func extendExpiryTx(tx *sql.Tx, telegramID int64, days int) error {
 	var expiresAt sql.NullTime
-	row := tx.QueryRow(`SELECT expires_at FROM users WHERE telegram_id = ?`, referrerTelegramID)
+	row := tx.QueryRow(`SELECT expires_at FROM users WHERE telegram_id = ?`, telegramID)
 	if err := row.Scan(&expiresAt); err != nil {
 		if err == sql.ErrNoRows {
 			return nil
@@ -447,14 +452,75 @@ func (d *DB) CreditReferral(referrerTelegramID int64, days int) error {
 	}
 	newExpiry := base.Add(time.Duration(days) * 24 * time.Hour)
 
-	if _, err := tx.Exec(
-		`UPDATE users SET expires_at = ?, referral_earned_days = referral_earned_days + ? WHERE telegram_id = ?`,
-		newExpiry, days, referrerTelegramID,
-	); err != nil {
-		return err
+	_, err := tx.Exec(`UPDATE users SET expires_at = ? WHERE telegram_id = ?`, newExpiry, telegramID)
+	return err
+}
+
+// CreditReferralForPayment credits the one-time referral payment bonus the
+// first time a referred user makes a real payment (not the free trial —
+// see bot.handleStart, which no longer credits anything on trial grant):
+// ReferralReferrerBonusDays to whoever referred userID, ReferralUserBonusDays
+// to userID themselves. Guarded by referral_payment_credited so it can only
+// ever fire once per referred user — a renewal payment, or a retried
+// webhook delivery for the same payment, is a safe no-op.
+//
+// Returns the referrer's telegram_id and credited=true only when a bonus
+// was actually paid out this call, so the caller can notify the referrer;
+// every no-op case (no referrer, already credited, unparseable referred_by,
+// referrer not a real account) reports credited=false without error.
+func (d *DB) CreditReferralForPayment(userID int64) (referrerID int64, credited bool, err error) {
+	user, err := d.GetByTelegramID(userID)
+	if err != nil {
+		return 0, false, fmt.Errorf("get user %d: %w", userID, err)
+	}
+	if user == nil || user.ReferredBy == "" || user.ReferralPaymentCredited {
+		return 0, false, nil
 	}
 
-	return tx.Commit()
+	referrerID, err = strconv.ParseInt(user.ReferredBy, 10, 64)
+	if err != nil {
+		return 0, false, fmt.Errorf("parse referred_by %q for telegram_id %d: %w", user.ReferredBy, userID, err)
+	}
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(
+		`UPDATE users SET referral_payment_credited = 1 WHERE telegram_id = ? AND referral_payment_credited = 0`,
+		userID,
+	)
+	if err != nil {
+		return 0, false, err
+	}
+	if affected, err := res.RowsAffected(); err != nil {
+		return 0, false, err
+	} else if affected == 0 {
+		// Claimed by a concurrent/earlier call (e.g. a retried webhook
+		// delivery for the same payment) between the read above and here —
+		// nothing left to do.
+		return 0, false, nil
+	}
+
+	if err := extendExpiryTx(tx, userID, ReferralUserBonusDays); err != nil {
+		return 0, false, fmt.Errorf("credit referred user %d: %w", userID, err)
+	}
+	if err := extendExpiryTx(tx, referrerID, ReferralReferrerBonusDays); err != nil {
+		return 0, false, fmt.Errorf("credit referrer %d: %w", referrerID, err)
+	}
+	if _, err := tx.Exec(
+		`UPDATE users SET referral_earned_days = referral_earned_days + ? WHERE telegram_id = ?`,
+		ReferralReferrerBonusDays, referrerID,
+	); err != nil {
+		return 0, false, fmt.Errorf("update referral_earned_days for referrer %d: %w", referrerID, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return referrerID, true, nil
 }
 
 // DeletePeer clears the stored WireGuard peer material for a user without
@@ -558,6 +624,43 @@ func (d *DB) VlessProvisionedUsers() ([]VlessUser, error) {
 			return nil, err
 		}
 		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// Referral is a minimal per-referred-user summary — everything
+// bot.handleMyReferrals needs to show a referrer their referral list,
+// without pulling the full User row it doesn't use.
+type Referral struct {
+	TelegramID              int64
+	TrialUsed               bool
+	ReferralPaymentCredited bool
+}
+
+// GetReferralsForUser returns every user referred by referrerTelegramID
+// (see SetReferredBy), for the bot's "Мои рефералы" screen. referred_by is
+// stored as text (see SetReferredBy's signature), so the lookup matches
+// against its string form.
+func (d *DB) GetReferralsForUser(referrerTelegramID int64) ([]Referral, error) {
+	rows, err := d.conn.Query(
+		`SELECT telegram_id, trial_used, referral_payment_credited FROM users WHERE referred_by = ?`,
+		strconv.FormatInt(referrerTelegramID, 10),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Referral
+	for rows.Next() {
+		var r Referral
+		var trialUsed, credited int64
+		if err := rows.Scan(&r.TelegramID, &trialUsed, &credited); err != nil {
+			return nil, err
+		}
+		r.TrialUsed = trialUsed != 0
+		r.ReferralPaymentCredited = credited != 0
+		out = append(out, r)
 	}
 	return out, rows.Err()
 }

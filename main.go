@@ -21,8 +21,21 @@ import (
 
 // Config mirrors config.yaml.
 type Config struct {
-	BotToken          string `yaml:"bot_token"`
-	Domain            string `yaml:"domain"`
+	BotToken string `yaml:"bot_token"`
+	// Domain is the cabinet/API's own public host — everything this
+	// backend serves itself (cabinet links, /api/sub and other VPN-client
+	// endpoints, /privacy, /instruction, /referral). Points directly at the
+	// origin, bypassing Cloudflare, so it stays fast on mobile networks for
+	// things fetched often (Happ re-polling /api/sub, opening the cabinet).
+	// See WebsiteDomain for the one link that must NOT use this value.
+	Domain string `yaml:"domain"`
+	// WebsiteDomain is the separate marketing site's host (site/, served
+	// directly by nginx — the Go backend has no route for it), left behind
+	// Cloudflare. Only used for the one link that must point there instead
+	// of Domain: the bot's /terms.html link (site/terms.html, a static
+	// file — unlike /privacy, which is this backend's own route despite
+	// the similar name, and correctly uses Domain).
+	WebsiteDomain     string `yaml:"website_domain"`
 	ServerEndpoint    string `yaml:"server_endpoint"`
 	ServerPublicKey   string `yaml:"server_public_key"`
 	SBPPhone          string `yaml:"sbp_phone"`
@@ -131,6 +144,7 @@ func main() {
 	telegramBot, err := bot.New(bot.Config{
 		Token:             cfg.BotToken,
 		Domain:            cfg.Domain,
+		WebsiteDomain:     cfg.WebsiteDomain,
 		SBPPhone:          cfg.SBPPhone,
 		SBPBank:           cfg.SBPBank,
 		SBPName:           cfg.SBPName,

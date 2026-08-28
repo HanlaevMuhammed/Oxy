@@ -23,10 +23,10 @@ import (
 
 // Цены тарифов в рублях.
 const (
-	Price1Month  = 79
-	Price3Month  = 199
-	Price6Month  = 349
-	Price12Month = 649
+	Price1Month  = 129
+	Price3Month  = 299
+	Price6Month  = 499
+	Price12Month = 799
 )
 
 // Prices сопоставляет длительность тарифа (в месяцах) с его ценой в рублях.

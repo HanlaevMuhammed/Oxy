@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	tgbotapi "github.com/go-telegram-bot-api/telegram-bot-api/v5"
@@ -16,11 +18,15 @@ import (
 	"oxy/wg"
 )
 
-// referralBonusDays is credited to a referrer's subscription (see
-// db.CreditReferral) once one of their referrals completes: subscribes to
-// the trial channel and starts the bot (see handleStart's trial-grant
-// branch, referral parsing in parseReferralArg).
-const referralBonusDays = 10
+// startDebounce is the minimum gap between two handleStart runs for the
+// same user before the second is treated as a duplicate and skipped
+// entirely. Guards against a user double/triple-tapping /start (or "«
+// Назад") — each tap is a genuinely distinct Telegram update (confirmed via
+// Run()'s update_id logging: rapid repeats showed different update_ids, not
+// the same one redelivered), so nothing upstream de-duplicates them; without
+// this, each one runs the full handleStart flow and sends its own cabinet-
+// link message.
+const startDebounce = 2 * time.Second
 
 // socks5ProxyAddr is the local SOCKS5 proxy the bot uses to reach the
 // Telegram Bot API (api.telegram.org is blocked without it from the ENTRY
@@ -29,8 +35,13 @@ const socks5ProxyAddr = "127.0.0.1:1080"
 
 // Config holds everything the bot needs that comes from config.yaml.
 type Config struct {
-	Token             string
+	Token string
+	// Domain is the cabinet/API's own direct host, bypassing Cloudflare —
+	// see main.Config.Domain's comment for why. WebsiteDomain is the one
+	// exception: the marketing site (site/terms.html), which stays behind
+	// Cloudflare and must not use Domain.
 	Domain            string
+	WebsiteDomain     string
 	SBPPhone          string
 	SBPBank           string
 	SBPName           string
@@ -51,6 +62,14 @@ type Bot struct {
 	cfg       Config
 	cryptoBot *payment.CryptoBotAPI
 	platega   *payment.PlategaAPI
+
+	// startMu guards startSeen, the last handleStart time per telegram_id
+	// (see startDebounce). Grows by one entry per distinct user ever seen
+	// and is never evicted — acceptable here: a time.Time per user is a few
+	// bytes, and this bot's user count doesn't warrant the complexity of a
+	// cleanup sweep for what stays a small map in practice.
+	startMu   sync.Mutex
+	startSeen map[int64]time.Time
 }
 
 // New creates a Bot, validating the token against the Telegram API. All
@@ -80,7 +99,23 @@ func New(cfg Config, database *db.DB, wgManager *wg.Manager) (*Bot, error) {
 		cfg:       cfg,
 		cryptoBot: payment.NewCryptoBotAPI(cfg.CryptoBotToken),
 		platega:   payment.NewPlategaAPI(cfg.PlategaMerchantID, cfg.PlategaSecret),
+		startSeen: make(map[int64]time.Time),
 	}, nil
+}
+
+// recentlyStarted reports whether handleStart already ran for telegramID
+// within the last startDebounce, and unconditionally records this call's
+// time regardless of the answer — so the check-and-record is one atomic
+// step under startMu, with no window where two near-simultaneous calls
+// could both see "not recent" and both proceed.
+func (b *Bot) recentlyStarted(telegramID int64) bool {
+	b.startMu.Lock()
+	defer b.startMu.Unlock()
+
+	now := time.Now()
+	last, seen := b.startSeen[telegramID]
+	b.startSeen[telegramID] = now
+	return seen && now.Sub(last) < startDebounce
 }
 
 // Username returns the bot's own @username, resolved via getMe on startup.
@@ -97,6 +132,21 @@ func (b *Bot) Run() {
 	updates := b.api.GetUpdatesChan(u)
 
 	for update := range updates {
+		// update_id logged here, not inside handleCommand, so a suspected
+		// duplicate can be told apart from a genuinely repeated command:
+		// the same update_id twice would mean tgbotapi redelivered it (a
+		// real bug, contradicting how GetUpdatesChan's offset bookkeeping
+		// reads — see the investigation this line came from); different
+		// update_ids for the same telegram_id in quick succession just
+		// means the user pressed /start more than once. update.Message is
+		// nil for callback-query updates (button presses), so message_id
+		// is only logged when there actually is one.
+		if update.Message != nil {
+			log.Printf("bot: Run: dispatching update_id=%d message_id=%d", update.UpdateID, update.Message.MessageID)
+		} else {
+			log.Printf("bot: Run: dispatching update_id=%d (callback)", update.UpdateID)
+		}
+
 		switch {
 		case update.Message != nil && update.Message.IsCommand():
 			b.handleCommand(update.Message)
@@ -139,6 +189,13 @@ func (b *Bot) handleCommand(msg *tgbotapi.Message) {
 // is msg.CommandArguments() for a real /start command, or "" for the
 // callback-triggered case, where there's no deep-link argument to honor.
 func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
+	log.Printf("bot: handleStart: enter telegram_id=%d chat_id=%d pay_arg=%q", telegramID, chatID, payArg)
+
+	if b.recentlyStarted(telegramID) {
+		log.Printf("bot: handleStart: telegram_id=%d debounced (last run <%s ago)", telegramID, startDebounce)
+		return
+	}
+
 	user, err := b.db.GetByTelegramID(telegramID)
 	if err != nil {
 		log.Printf("bot: get user %d: %v", telegramID, err)
@@ -185,6 +242,8 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
 			return
 		}
+		log.Printf("bot: handleStart: telegram_id=%d token regenerated, trial_used=%v is_active=%v",
+			telegramID, user.TrialUsed, user.IsActive())
 
 		if !user.TrialUsed && !user.IsActive() {
 			// Shown on every /start while still eligible, not just the one
@@ -217,23 +276,12 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 				user.TrialUsed = true
 				user.ExpiresAt = trialExpiresAt
 
-				// This is the one point where "referred, subscribed to the
-				// channel, started the bot" is all simultaneously true for
-				// the first time — piggybacking on the trial grant's own
-				// one-time gate (guarded above by !user.TrialUsed) means the
-				// referrer can't be credited twice for the same referral.
-				if user.ReferredBy != "" {
-					if referrerID, err := strconv.ParseInt(user.ReferredBy, 10, 64); err != nil {
-						log.Printf("bot: parse referred_by %q for %d: %v", user.ReferredBy, telegramID, err)
-					} else if err := b.db.CreditReferral(referrerID, referralBonusDays); err != nil {
-						log.Printf("bot: credit referral for %d (referrer %d): %v", telegramID, referrerID, err)
-					} else {
-						b.send(referrerID, fmt.Sprintf(
-							"🎁 Ваш реферал подписался на канал и запустил бота — начислено +%d дней подписки!",
-							referralBonusDays,
-						))
-					}
-				}
+				// Referral bonuses are no longer credited here — only on a
+				// referred user's first real payment (see
+				// db.CreditReferralForPayment, called from
+				// web.Handler.afterPaymentActivation). The free trial isn't
+				// a strong enough signal that a referral was worth
+				// anything; someone can claim it and never pay at all.
 
 				b.send(chatID, fmt.Sprintf(
 					"🎉 Вам активирован бесплатный пробный период на 3 дня! Подписка активна до %s (МСК).",
@@ -242,7 +290,9 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			}
 		}
 
-		if text, ok := trialNotice(user); ok {
+		text, ok := trialNotice(user)
+		log.Printf("bot: handleStart: telegram_id=%d trialNotice sent=%v", telegramID, ok)
+		if ok {
 			b.send(chatID, text)
 		}
 	}
@@ -270,6 +320,7 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 
 	reply := tgbotapi.NewMessage(chatID, text)
 	reply.ReplyMarkup = keyboard
+	log.Printf("bot: handleStart: telegram_id=%d sending cabinet link message", telegramID)
 	if _, err := b.api.Send(reply); err != nil {
 		log.Printf("bot: send start message: %v", err)
 	}
@@ -331,17 +382,19 @@ func (b *Bot) handleReferral(telegramID, chatID int64) {
 	link := b.referralLink(telegramID)
 	text := fmt.Sprintf(
 		"🎁 *Реферальная программа*\n\n"+
-			"За каждого друга, который перейдёт по вашей ссылке, подпишется на канал и запустит бота, вы получаете "+
-			"+%d дней подписки.\n\n"+
-			"Ваша ссылка:\n%s\n\n"+
+			"Пригласите друга — когда он оплатит подписку (от 1 месяца), вы получите "+
+			"+%d дней, а он — бонусные +%d дней сверх оплаченного тарифа.\n\n"+
 			"Заработано дней: %d",
-		referralBonusDays, link, user.ReferralEarnedDays,
+		db.ReferralReferrerBonusDays, db.ReferralUserBonusDays, user.ReferralEarnedDays,
 	)
 
 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonURL("Условия", fmt.Sprintf("%s/referral", b.cfg.Domain)),
 			tgbotapi.NewInlineKeyboardButtonData("Моя ссылка", "copy_ref"),
+		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Мои рефералы", "my_referrals"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
@@ -351,8 +404,61 @@ func (b *Bot) handleReferral(telegramID, chatID int64) {
 	reply := tgbotapi.NewMessage(chatID, text)
 	reply.ParseMode = tgbotapi.ModeMarkdown
 	reply.ReplyMarkup = keyboard
-	if _, err := b.api.Send(reply); err != nil {
+	log.Printf("bot: handleReferral: telegram_id=%d sending link=%q", telegramID, link)
+	sent, err := b.api.Send(reply)
+	if err != nil {
 		log.Printf("bot: send referral message: %v", err)
+	} else {
+		log.Printf("bot: handleReferral: telegram_id=%d sent message_id=%d", telegramID, sent.MessageID)
+	}
+}
+
+// handleMyReferrals shows a referrer the list of users they've referred
+// (see SetReferredBy) and each one's status: whether they've made their
+// first payment yet (see db.CreditReferralForPayment — the actual trigger
+// for the referrer's bonus) and whether they've used their free trial.
+// Takes telegramID/chatID directly, not *tgbotapi.Message — reached only
+// from the "Мои рефералы" button on /referral.
+func (b *Bot) handleMyReferrals(telegramID, chatID int64) {
+	referrals, err := b.db.GetReferralsForUser(telegramID)
+	if err != nil {
+		log.Printf("bot: get referrals for %d: %v", telegramID, err)
+		b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
+		return
+	}
+
+	text := "Вы ещё никого не пригласили."
+	if len(referrals) > 0 {
+		lines := make([]string, 0, len(referrals)+1)
+		lines = append(lines, "👥 *Мои рефералы*")
+		for _, r := range referrals {
+			status := "⏳ не оплатил"
+			if r.ReferralPaymentCredited {
+				status = "✅ оплатил"
+			}
+			trial := "не использован"
+			if r.TrialUsed {
+				trial = "использован"
+			}
+			lines = append(lines, fmt.Sprintf("👤 `%d` — %s, пробный %s", r.TelegramID, status, trial))
+		}
+		text = strings.Join(lines, "\n")
+	}
+
+	// Back goes to /referral, not /start — this screen is reached from
+	// there, so returning to the main menu instead would be a dead end for
+	// anyone wanting to check their referral link or terms again.
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("« Назад", "referral"),
+		),
+	)
+
+	reply := tgbotapi.NewMessage(chatID, text)
+	reply.ParseMode = tgbotapi.ModeMarkdown
+	reply.ReplyMarkup = keyboard
+	if _, err := b.api.Send(reply); err != nil {
+		log.Printf("bot: send my_referrals message: %v", err)
 	}
 }
 
@@ -419,6 +525,17 @@ func (b *Bot) cabinetLink(telegramID int64) string {
 	return fmt.Sprintf("%s/lk/%s", b.cfg.Domain, user.Token)
 }
 
+// tariffsLink returns telegramID's cabinet tariffs page, or just the bare
+// domain if they have no account yet or no live token — same fallback as
+// cabinetLink, used by handleStatus's "Продлить" button.
+func (b *Bot) tariffsLink(telegramID int64) string {
+	user, err := b.db.GetByTelegramID(telegramID)
+	if err != nil || user == nil || user.Token == "" {
+		return b.cfg.Domain
+	}
+	return fmt.Sprintf("%s/lk/%s/tariffs", b.cfg.Domain, user.Token)
+}
+
 // sendPaymentMethodChoice is step 1 of the payment flow: show the tariff
 // grid and let the user pick how they'll pay, before a tariff is chosen.
 //
@@ -466,25 +583,27 @@ func (b *Bot) handleStatus(telegramID, chatID int64) {
 	// b.send(chatID, fmt.Sprintf("📊 Статус подписки будет доступен после запуска.\n\nКанал - %s\nПоддержка - %s", b.cfg.TrialChannel, b.cfg.Support))
 	// return
 
+	tariffsLink := b.tariffsLink(telegramID)
+
 	user, err := b.db.GetByTelegramID(telegramID)
 	if err != nil {
 		log.Printf("bot: get user %d: %v", telegramID, err)
-		b.sendWithBackButton(chatID, "⚠️ Произошла ошибка, попробуйте позже.", false)
+		b.sendWithBackButton(chatID, "⚠️ Произошла ошибка, попробуйте позже.", false, tariffsLink)
 		return
 	}
 
 	if user == nil {
-		b.sendWithBackButton(chatID, "❌ *Подписка не активна*\n\n/subscribe — оплатить", true)
+		b.sendWithBackButton(chatID, "❌ *Подписка не активна*\n\n/subscribe — оплатить", true, tariffsLink)
 		return
 	}
 
 	if text, ok := trialNotice(user); ok {
-		b.sendWithBackButton(chatID, text, false)
+		b.sendWithBackButton(chatID, text, false, tariffsLink)
 		return
 	}
 
 	if !user.IsActive() {
-		b.sendWithBackButton(chatID, "❌ *Подписка не активна*\n\n/subscribe — оплатить", true)
+		b.sendWithBackButton(chatID, "❌ *Подписка не активна*\n\n/subscribe — оплатить", true, tariffsLink)
 		return
 	}
 
@@ -495,7 +614,7 @@ func (b *Bot) handleStatus(telegramID, chatID int64) {
 	if user.SubscriptionID != "" {
 		text += "\nАвтопродление: активно"
 	}
-	b.sendWithBackButton(chatID, text, true)
+	b.sendWithBackButton(chatID, text, true, tariffsLink)
 }
 
 // trialNotice reports the trial-specific message to show for user, if any
@@ -543,7 +662,10 @@ func (b *Bot) handlePrivacy(msg *tgbotapi.Message) {
 }
 
 func (b *Bot) handleTerms(msg *tgbotapi.Message) {
-	text := fmt.Sprintf("📄 Пользовательское соглашение Oxygen Proxy:\n\n%s/terms.html", b.cfg.Domain)
+	// site/terms.html is served directly by nginx as a static file, not by
+	// this backend — it belongs on the marketing site's (Cloudflare-fronted)
+	// domain, not the cabinet/API's direct one. See Config.WebsiteDomain.
+	text := fmt.Sprintf("📄 Пользовательское соглашение Oxygen Proxy:\n\n%s/terms.html", b.cfg.WebsiteDomain)
 	b.send(msg.Chat.ID, text)
 }
 
@@ -586,14 +708,40 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		b.handleStart(cb.From.ID, cb.Message.Chat.ID, "")
 	case "referral":
 		b.handleReferral(cb.From.ID, cb.Message.Chat.ID)
+	case "my_referrals":
+		b.handleMyReferrals(cb.From.ID, cb.Message.Chat.ID)
 	case "copy_ref":
-		// There's no real "copy to clipboard" action a bot can trigger on
-		// the user's device — this library predates Bot API 8.0's
-		// copy_text button. Sending the link back wrapped in backticks is
-		// the practical equivalent: every Telegram client renders inline
-		// code as tap-to-copy.
+		// Plain text, not sendMarkdown: Telegram auto-links a bare URL in
+		// plain messages regardless of parse mode, so this doesn't need
+		// ParseMode at all — and the link contains underscores
+		// (oxy_proxybot, ref_<id>), which legacy Markdown would otherwise
+		// parse as an italic delimiter pair, splitting the link's own text.
 		link := b.referralLink(cb.From.ID)
-		b.sendMarkdown(cb.Message.Chat.ID, fmt.Sprintf("📋 Ваша реферальная ссылка:\n\n`%s`", link))
+		text := fmt.Sprintf("📋 Ваша реферальная ссылка:\n\n%s", link)
+
+		// t.me/share/url is Telegram's own share-sheet link — opening it
+		// (in Telegram or a browser) brings up Telegram's native forward
+		// picker with url/text pre-filled. There's no bot-triggerable
+		// native share dialog otherwise; this is the standard workaround.
+		shareURL := fmt.Sprintf(
+			"https://t.me/share/url?url=%s&text=%s",
+			url.QueryEscape(link), url.QueryEscape("Присоединяйся к Oxy Proxy 🎁"),
+		)
+
+		keyboard := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonURL("Поделиться", shareURL),
+			),
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
+			),
+		)
+
+		reply := tgbotapi.NewMessage(cb.Message.Chat.ID, text)
+		reply.ReplyMarkup = keyboard
+		if _, err := b.api.Send(reply); err != nil {
+			log.Printf("bot: send copy_ref message: %v", err)
+		}
 	// Payment moved to the personal cabinet — these callbacks (and the
 	// functions/parsers they call) are kept commented out, not deleted, in
 	// case the bot-side payment flow is needed again.
@@ -614,8 +762,8 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	// 	b.sendCryptoTariffsForAsset(cb.Message.Chat.ID, payment.AssetTON)
 	// case "crypto_asset_btc":
 	// 	b.sendCryptoTariffsForAsset(cb.Message.Chat.ID, payment.AssetBTC)
-	// case "autorenew_no":
-	// 	b.send(cb.Message.Chat.ID, "Хорошо, автопродление не подключено. Оформить его можно в любой момент через /subscribe.")
+	case "autorenew_no":
+		b.send(cb.Message.Chat.ID, "Хорошо, автопродление не подключено. Управлять подпиской можно в личном кабинете.")
 	default:
 		// if months, asset, ok := parseCryptoTariffCallback(cb.Data); ok {
 		// 	b.createCryptoInvoice(cb.Message.Chat.ID, cb.From.ID, months, asset)
@@ -625,9 +773,9 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		// 	b.createPlategaPayment(cb.Message.Chat.ID, cb.From, method, months)
 		// 	return
 		// }
-		// if months, ok := parseAutoRenewYesCallback(cb.Data); ok {
-		// 	b.createPlategaSubscription(cb.Message.Chat.ID, cb.From, months)
-		// }
+		if months, ok := parseAutoRenewYesCallback(cb.Data); ok {
+			b.createPlategaSubscription(cb.Message.Chat.ID, cb.From, months)
+		}
 	}
 }
 
@@ -675,221 +823,218 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 // 		),
 // 	)
 
-// 	reply := tgbotapi.NewMessage(chatID, "💎 *Оплата криптовалютой*\n\nВыберите валюту:")
-// 	reply.ParseMode = tgbotapi.ModeMarkdown
-// 	reply.ReplyMarkup = keyboard
-// 	if _, err := b.api.Send(reply); err != nil {
-// 		log.Printf("bot: send crypto asset choice: %v", err)
-// 	}
-// }
+//		reply := tgbotapi.NewMessage(chatID, "💎 *Оплата криптовалютой*\n\nВыберите валюту:")
+//		reply.ParseMode = tgbotapi.ModeMarkdown
+//		reply.ReplyMarkup = keyboard
+//		if _, err := b.api.Send(reply); err != nil {
+//			log.Printf("bot: send crypto asset choice: %v", err)
+//		}
+//	}
 //
 // sendCryptoTariffsForAsset is step 2: show tariffs priced in rubles with
 // an approximate amount in the already-chosen asset next to each.
 //
-// func (b *Bot) sendCryptoTariffsForAsset(chatID int64, asset string) {
-// 	assetLower := strings.ToLower(asset)
+//	func (b *Bot) sendCryptoTariffsForAsset(chatID int64, asset string) {
+//		assetLower := strings.ToLower(asset)
 //
-// 	button := func(months int) tgbotapi.InlineKeyboardButton {
-// 		price := payment.Prices[months]
-// 		text := fmt.Sprintf("%d мес — %d₽", months, price)
-// 		if approx, err := payment.GetCryptoPrice(months, asset); err == nil {
-// 			text = fmt.Sprintf("%d мес — %d₽ (~%s %s)", months, price, approx, asset)
-// 		}
-// 		return tgbotapi.NewInlineKeyboardButtonData(text, fmt.Sprintf("crypto_%d_%s", months, assetLower))
-// 	}
+//		button := func(months int) tgbotapi.InlineKeyboardButton {
+//			price := payment.Prices[months]
+//			text := fmt.Sprintf("%d мес — %d₽", months, price)
+//			if approx, err := payment.GetCryptoPrice(months, asset); err == nil {
+//				text = fmt.Sprintf("%d мес — %d₽ (~%s %s)", months, price, approx, asset)
+//			}
+//			return tgbotapi.NewInlineKeyboardButtonData(text, fmt.Sprintf("crypto_%d_%s", months, assetLower))
+//		}
 //
-// 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
-// 		tgbotapi.NewInlineKeyboardRow(button(1)),
-// 		tgbotapi.NewInlineKeyboardRow(button(3)),
-// 		tgbotapi.NewInlineKeyboardRow(button(6)),
-// 		tgbotapi.NewInlineKeyboardRow(button(12)),
-// 	)
+//		keyboard := tgbotapi.NewInlineKeyboardMarkup(
+//			tgbotapi.NewInlineKeyboardRow(button(1)),
+//			tgbotapi.NewInlineKeyboardRow(button(3)),
+//			tgbotapi.NewInlineKeyboardRow(button(6)),
+//			tgbotapi.NewInlineKeyboardRow(button(12)),
+//		)
 //
-// 	reply := tgbotapi.NewMessage(chatID, fmt.Sprintf("💎 *Оплата %s*\n\nВыберите тариф:", asset))
-// 	reply.ParseMode = tgbotapi.ModeMarkdown
-// 	reply.ReplyMarkup = keyboard
-// 	if _, err := b.api.Send(reply); err != nil {
-// 		log.Printf("bot: send crypto tariffs for %s: %v", asset, err)
-// 	}
-// }
+//		reply := tgbotapi.NewMessage(chatID, fmt.Sprintf("💎 *Оплата %s*\n\nВыберите тариф:", asset))
+//		reply.ParseMode = tgbotapi.ModeMarkdown
+//		reply.ReplyMarkup = keyboard
+//		if _, err := b.api.Send(reply); err != nil {
+//			log.Printf("bot: send crypto tariffs for %s: %v", asset, err)
+//		}
+//	}
 //
-// func (b *Bot) createCryptoInvoice(chatID, telegramID int64, months int, asset string) {
-// 	payURL, err := b.cryptoBot.CreateInvoice(telegramID, months, asset)
-// 	if err != nil {
-// 		log.Printf("bot: create invoice for %d (%d мес., %s): %v", telegramID, months, asset, err)
-// 		b.send(chatID, "⚠️ Не удалось создать счёт на оплату. Попробуйте позже.")
-// 		return
-// 	}
+//	func (b *Bot) createCryptoInvoice(chatID, telegramID int64, months int, asset string) {
+//		payURL, err := b.cryptoBot.CreateInvoice(telegramID, months, asset)
+//		if err != nil {
+//			log.Printf("bot: create invoice for %d (%d мес., %s): %v", telegramID, months, asset, err)
+//			b.send(chatID, "⚠️ Не удалось создать счёт на оплату. Попробуйте позже.")
+//			return
+//		}
 //
-// 	approx, err := payment.GetCryptoPrice(months, asset)
-// 	if err != nil {
-// 		log.Printf("bot: get crypto price for %d мес./%s: %v", months, asset, err)
-// 		approx = "—"
-// 	}
+//		approx, err := payment.GetCryptoPrice(months, asset)
+//		if err != nil {
+//			log.Printf("bot: get crypto price for %d мес./%s: %v", months, asset, err)
+//			approx = "—"
+//		}
 //
-// 	text := fmt.Sprintf(
-// 		"💎 *Оплата %s*\n\n"+
-// 			"Тариф: %d мес. — %d₽\n"+
-// 			"К оплате: %s %s\n\n"+
-// 			"👉 %s\n\n"+
-// 			"После оплаты подписка активируется автоматически.",
-// 		asset, months, payment.Prices[months], approx, asset, payURL,
-// 	)
-// 	b.sendMarkdown(chatID, text)
-// }
+//		text := fmt.Sprintf(
+//			"💎 *Оплата %s*\n\n"+
+//				"Тариф: %d мес. — %d₽\n"+
+//				"К оплате: %s %s\n\n"+
+//				"👉 %s\n\n"+
+//				"После оплаты подписка активируется автоматически.",
+//			asset, months, payment.Prices[months], approx, asset, payURL,
+//		)
+//		b.sendMarkdown(chatID, text)
+//	}
 //
 // plategaMethodLabels are the display labels for each Platega payment
 // method, shared between the tariff-selection message and the final
 // payment message.
 //
-// var plategaMethodLabels = map[string]string{
-// 	"crypto": "💎 Крипта",
-// 	"sbp":    "🏦 СБП",
-// 	"card":   "💳 Карта",
-// }
+//	var plategaMethodLabels = map[string]string{
+//		"crypto": "💎 Крипта",
+//		"sbp":    "🏦 СБП",
+//		"card":   "💳 Карта",
+//	}
 //
 // parsePlategaTariffCallback parses "pgw_pay_{method}_{months}" callback
 // data (e.g. "pgw_pay_sbp_3") produced by sendPlategaTariffs into the
 // chosen method and tariff.
 //
-// func parsePlategaTariffCallback(data string) (method string, months int, ok bool) {
-// 	rest, found := strings.CutPrefix(data, "pgw_pay_")
-// 	if !found {
-// 		return "", 0, false
-// 	}
-// 	parts := strings.SplitN(rest, "_", 2)
-// 	if len(parts) != 2 {
-// 		return "", 0, false
-// 	}
-// 	method = parts[0]
-// 	if _, known := plategaMethodLabels[method]; !known {
-// 		return "", 0, false
-// 	}
-// 	months, err := strconv.Atoi(parts[1])
-// 	if err != nil {
-// 		return "", 0, false
-// 	}
-// 	if _, ok := payment.Prices[months]; !ok {
-// 		return "", 0, false
-// 	}
-// 	return method, months, true
-// }
+//	func parsePlategaTariffCallback(data string) (method string, months int, ok bool) {
+//		rest, found := strings.CutPrefix(data, "pgw_pay_")
+//		if !found {
+//			return "", 0, false
+//		}
+//		parts := strings.SplitN(rest, "_", 2)
+//		if len(parts) != 2 {
+//			return "", 0, false
+//		}
+//		method = parts[0]
+//		if _, known := plategaMethodLabels[method]; !known {
+//			return "", 0, false
+//		}
+//		months, err := strconv.Atoi(parts[1])
+//		if err != nil {
+//			return "", 0, false
+//		}
+//		if _, ok := payment.Prices[months]; !ok {
+//			return "", 0, false
+//		}
+//		return method, months, true
+//	}
 //
 // sendPlategaTariffs is step 2 of the Platega flow: show tariffs for the
 // already-chosen payment method.
 //
-// func (b *Bot) sendPlategaTariffs(chatID int64, method string) {
-// 	button := func(months int) tgbotapi.InlineKeyboardButton {
-// 		price := payment.Prices[months]
-// 		text := fmt.Sprintf("%d мес — %d₽", months, price)
-// 		return tgbotapi.NewInlineKeyboardButtonData(text, fmt.Sprintf("pgw_pay_%s_%d", method, months))
-// 	}
+//	func (b *Bot) sendPlategaTariffs(chatID int64, method string) {
+//		button := func(months int) tgbotapi.InlineKeyboardButton {
+//			price := payment.Prices[months]
+//			text := fmt.Sprintf("%d мес — %d₽", months, price)
+//			return tgbotapi.NewInlineKeyboardButtonData(text, fmt.Sprintf("pgw_pay_%s_%d", method, months))
+//		}
 //
-// 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
-// 		tgbotapi.NewInlineKeyboardRow(button(1)),
-// 		tgbotapi.NewInlineKeyboardRow(button(3)),
-// 		tgbotapi.NewInlineKeyboardRow(button(6)),
-// 		tgbotapi.NewInlineKeyboardRow(button(12)),
-// 	)
+//		keyboard := tgbotapi.NewInlineKeyboardMarkup(
+//			tgbotapi.NewInlineKeyboardRow(button(1)),
+//			tgbotapi.NewInlineKeyboardRow(button(3)),
+//			tgbotapi.NewInlineKeyboardRow(button(6)),
+//			tgbotapi.NewInlineKeyboardRow(button(12)),
+//		)
 //
-// 	reply := tgbotapi.NewMessage(chatID, fmt.Sprintf("%s\n\nВыберите тариф:", plategaMethodLabels[method]))
-// 	reply.ParseMode = tgbotapi.ModeMarkdown
-// 	reply.ReplyMarkup = keyboard
-// 	if _, err := b.api.Send(reply); err != nil {
-// 		log.Printf("bot: send platega tariffs for %s: %v", method, err)
-// 	}
-// }
+//		reply := tgbotapi.NewMessage(chatID, fmt.Sprintf("%s\n\nВыберите тариф:", plategaMethodLabels[method]))
+//		reply.ParseMode = tgbotapi.ModeMarkdown
+//		reply.ReplyMarkup = keyboard
+//		if _, err := b.api.Send(reply); err != nil {
+//			log.Printf("bot: send platega tariffs for %s: %v", method, err)
+//		}
+//	}
 //
 // plategaReturnURLs builds the return/failedUrl Platega sends the payer
 // back to after paying (or cancelling) — their personal cabinet if we know
 // their current token, otherwise the bare domain.
-//
-// func (b *Bot) plategaReturnURLs(telegramID int64) (returnURL, failURL string) {
-// 	user, err := b.db.GetByTelegramID(telegramID)
-// 	if err != nil || user == nil || user.Token == "" {
-// 		return b.cfg.Domain, b.cfg.Domain
-// 	}
-// 	link := fmt.Sprintf("%s/lk/%s", b.cfg.Domain, user.Token)
-// 	return link, link
-// }
-//
+func (b *Bot) plategaReturnURLs(telegramID int64) (returnURL, failURL string) {
+	user, err := b.db.GetByTelegramID(telegramID)
+	if err != nil || user == nil || user.Token == "" {
+		return b.cfg.Domain, b.cfg.Domain
+	}
+	link := fmt.Sprintf("%s/lk/%s", b.cfg.Domain, user.Token)
+	return link, link
+}
+
 // createPlategaPayment is step 3: open the Platega payment and send the
 // user its URL. The transaction is recorded via db.SavePlategaPayment so
 // the web handler's webhook (which carries only the transaction ID, no
 // metadata of ours) can attribute it back to this user and tariff.
 //
-// func (b *Bot) createPlategaPayment(chatID int64, from *tgbotapi.User, method string, months int) {
-// 	methodCode, ok := payment.PlategaMethodCodeForName(method)
-// 	if !ok {
-// 		b.send(chatID, "⚠️ Неизвестный способ оплаты.")
-// 		return
-// 	}
+//	func (b *Bot) createPlategaPayment(chatID int64, from *tgbotapi.User, method string, months int) {
+//		methodCode, ok := payment.PlategaMethodCodeForName(method)
+//		if !ok {
+//			b.send(chatID, "⚠️ Неизвестный способ оплаты.")
+//			return
+//		}
 //
-// 	price := payment.Prices[months]
-// 	payload := fmt.Sprintf("%d|%d", from.ID, months)
-// 	returnURL, failURL := b.plategaReturnURLs(from.ID)
+//		price := payment.Prices[months]
+//		payload := fmt.Sprintf("%d|%d", from.ID, months)
+//		returnURL, failURL := b.plategaReturnURLs(from.ID)
 //
-// 	transactionID, payURL, err := b.platega.CreatePayment(
-// 		methodCode, price, "RUB",
-// 		fmt.Sprintf("Oxy Proxy — %d мес.", months),
-// 		returnURL, failURL, payload,
-// 		strconv.FormatInt(from.ID, 10), plategaUserName(from),
-// 	)
-// 	if err != nil {
-// 		log.Printf("bot: create platega payment for %d (%d мес., %s): %v", from.ID, months, method, err)
-// 		b.send(chatID, "⚠️ Не удалось создать платёж. Попробуйте позже.")
-// 		return
-// 	}
+//		transactionID, payURL, err := b.platega.CreatePayment(
+//			methodCode, price, "RUB",
+//			fmt.Sprintf("Oxy Proxy — %d мес.", months),
+//			returnURL, failURL, payload,
+//			strconv.FormatInt(from.ID, 10), plategaUserName(from),
+//		)
+//		if err != nil {
+//			log.Printf("bot: create platega payment for %d (%d мес., %s): %v", from.ID, months, method, err)
+//			b.send(chatID, "⚠️ Не удалось создать платёж. Попробуйте позже.")
+//			return
+//		}
 //
-// 	if err := b.db.SavePlategaPayment(transactionID, from.ID, months); err != nil {
-// 		log.Printf("bot: save platega payment %s: %v", transactionID, err)
-// 		b.send(chatID, "⚠️ Не удалось создать платёж. Попробуйте позже.")
-// 		return
-// 	}
+//		if err := b.db.SavePlategaPayment(transactionID, from.ID, months); err != nil {
+//			log.Printf("bot: save platega payment %s: %v", transactionID, err)
+//			b.send(chatID, "⚠️ Не удалось создать платёж. Попробуйте позже.")
+//			return
+//		}
 //
-// 	text := fmt.Sprintf(
-// 		"%s\n\n"+
-// 			"Тариф: %d мес. — %d₽\n\n"+
-// 			"👉 %s\n\n"+
-// 			"После оплаты подписка активируется автоматически."+
-// 			"Не забудьте скопировать конфиг в личном кабинете и вставить в ios приложение",
-// 		plategaMethodLabels[method], months, price, payURL,
-// 	)
-// 	b.sendMarkdown(chatID, text)
-// }
+//		text := fmt.Sprintf(
+//			"%s\n\n"+
+//				"Тариф: %d мес. — %d₽\n\n"+
+//				"👉 %s\n\n"+
+//				"После оплаты подписка активируется автоматически."+
+//				"Не забудьте скопировать конфиг в личном кабинете и вставить в ios приложение",
+//			plategaMethodLabels[method], months, price, payURL,
+//		)
+//		b.sendMarkdown(chatID, text)
+//	}
 //
 // parseAutoRenewYesCallback parses "autorenew_yes_{months}" callback data
 // produced by OfferAutoRenew into the tariff to bill on each future charge.
-//
-// func parseAutoRenewYesCallback(data string) (months int, ok bool) {
-// 	rest, found := strings.CutPrefix(data, "autorenew_yes_")
-// 	if !found {
-// 		return 0, false
-// 	}
-// 	months, err := strconv.Atoi(rest)
-// 	if err != nil {
-// 		return 0, false
-// 	}
-// 	if _, ok := payment.Prices[months]; !ok {
-// 		return 0, false
-// 	}
-// 	return months, true
-// }
-//
+func parseAutoRenewYesCallback(data string) (months int, ok bool) {
+	rest, found := strings.CutPrefix(data, "autorenew_yes_")
+	if !found {
+		return 0, false
+	}
+	months, err := strconv.Atoi(rest)
+	if err != nil {
+		return 0, false
+	}
+	if _, ok := payment.Prices[months]; !ok {
+		return 0, false
+	}
+	return months, true
+}
+
 // plategaUserName picks the best available display name to send Platega as
 // metadata, falling back to a stable placeholder if Telegram gave us
 // neither a username nor a first name.
-//
-// func plategaUserName(from *tgbotapi.User) string {
-// 	if from.UserName != "" {
-// 		return from.UserName
-// 	}
-// 	if from.FirstName != "" {
-// 		return from.FirstName
-// 	}
-// 	return fmt.Sprintf("user_%d", from.ID)
-// }
-//
+func plategaUserName(from *tgbotapi.User) string {
+	if from.UserName != "" {
+		return from.UserName
+	}
+	if from.FirstName != "" {
+		return from.FirstName
+	}
+	return fmt.Sprintf("user_%d", from.ID)
+}
+
 // createPlategaSubscription is called when the user answers "Да" to the
 // post-payment auto-renew offer: opens a recurring Platega subscription
 // (always via PlategaMethodSubscription — SBP/crypto don't support
@@ -901,36 +1046,49 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 // CONFIRMED one-time transaction, only for a subscription (see
 // PlategaAPI.CancelSubscription). The one-time payment and the new
 // subscription are independent from here on.
-//
-// func (b *Bot) createPlategaSubscription(chatID int64, from *tgbotapi.User, months int) {
-// 	price := payment.Prices[months]
-// 	payload := fmt.Sprintf("%d|%d", from.ID, months)
-// 	returnURL, failURL := b.plategaReturnURLs(from.ID)
-//
-// 	subscriptionID, redirectURL, err := b.platega.CreateSubscription(
-// 		payment.PlategaMethodSubscription, price, "RUB",
-// 		fmt.Sprintf("Oxy Proxy — автопродление %d мес.", months),
-// 		returnURL, failURL, payload,
-// 		strconv.FormatInt(from.ID, 10), plategaUserName(from),
-// 		payment.IntervalMonth,
-// 	)
-// 	if err != nil {
-// 		log.Printf("bot: create platega subscription for %d (%d мес.): %v", from.ID, months, err)
-// 		b.send(chatID, "⚠️ Не удалось подключить автопродление. Попробуйте позже через /subscribe.")
-// 		return
-// 	}
-//
-// 	if err := b.db.SetSubscriptionID(from.ID, subscriptionID); err != nil {
-// 		log.Printf("bot: save subscription id for %d: %v", from.ID, err)
-// 		b.send(chatID, "⚠️ Не удалось подключить автопродление. Попробуйте позже через /subscribe.")
-// 		return
-// 	}
-//
-// 	b.send(chatID, fmt.Sprintf(
-// 		"Осталось подтвердить автопродление — перейдите по ссылке:\n\n👉 %s",
-// 		redirectURL,
-// 	))
-// }
+func (b *Bot) createPlategaSubscription(chatID int64, from *tgbotapi.User, months int) {
+	price := payment.Prices[months]
+	payload := fmt.Sprintf("%d|%d", from.ID, months)
+	returnURL, failURL := b.plategaReturnURLs(from.ID)
+
+	subscriptionID, redirectURL, err := b.platega.CreateSubscription(
+		payment.PlategaMethodSubscription, price, "RUB",
+		fmt.Sprintf("Oxy Proxy — автопродление %d мес.", months),
+		returnURL, failURL, payload,
+		strconv.FormatInt(from.ID, 10), plategaUserName(from),
+		payment.IntervalMonth,
+	)
+	if err != nil {
+		log.Printf("bot: create platega subscription for %d (%d мес.): %v", from.ID, months, err)
+		b.send(chatID, "⚠️ Не удалось подключить автопродление. Попробуйте позже в личном кабинете.")
+		return
+	}
+
+	if err := b.db.SetSubscriptionID(from.ID, subscriptionID); err != nil {
+		log.Printf("bot: save subscription id for %d: %v", from.ID, err)
+		b.send(chatID, "⚠️ Не удалось подключить автопродление. Попробуйте позже в личном кабинете.")
+		return
+	}
+
+	b.send(chatID, fmt.Sprintf(
+		"Осталось подтвердить автопродление — перейдите по ссылке:\n\n👉 %s",
+		redirectURL,
+	))
+}
+
+// NotifyReferralBonus tells a referrer their bonus days were just credited,
+// after one of their referrals made their first real payment (see
+// db.CreditReferralForPayment, called from web.Handler.afterPaymentActivation
+// — this is the only place that calls NotifyReferralBonus). Implements
+// web.Notifier.
+func (b *Bot) NotifyReferralBonus(telegramID int64, days int) error {
+	text := fmt.Sprintf(
+		"🎁 Ваш реферал оплатил подписку — начислено +%d дней!",
+		days,
+	)
+	_, err := b.api.Send(tgbotapi.NewMessage(telegramID, text))
+	return err
+}
 
 // SendActivationNotification tells the user their payment went through and
 // the subscription is now active, so they don't have to check the cabinet
@@ -938,7 +1096,7 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 // for their private chat with the bot.
 func (b *Bot) SendActivationNotification(userID int64, amount, months int, ref string, expiresAt time.Time) error {
 	text := fmt.Sprintf(
-		"🎉 Оплата прошла успешно"+
+		"🎉 Оплата прошла успешно\n"+
 			"*Поступил платёж %d₽* (%s)\n\n"+
 			"Тариф: %d мес.\n"+
 			"Ваш аккаунт активирован!\n"+
@@ -985,13 +1143,15 @@ func (b *Bot) sendMarkdown(chatID int64, text string) {
 	}
 }
 
-// sendWithBackButton sends text with the same "« Назад" button back to
-// /start that the help screen uses, so a user reached this message from a
-// callback (e.g. the "📊 Статус" button) rather than typing /status can get
-// back to the main menu without retyping a command.
-func (b *Bot) sendWithBackButton(chatID int64, text string, markdown bool) {
+// sendWithBackButton sends text with a "Продлить" button (opening the
+// cabinet's tariffs page) next to the same "« Назад" button back to /start
+// that the help screen uses. Used only by handleStatus, on every branch —
+// whether or not a subscription is currently active, there should always
+// be a way to pay right from the status screen.
+func (b *Bot) sendWithBackButton(chatID int64, text string, markdown bool, tariffsLink string) {
 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
 		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonURL("Продлить", tariffsLink),
 			tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
 		),
 	)
