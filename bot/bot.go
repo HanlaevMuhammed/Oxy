@@ -314,7 +314,7 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			tgbotapi.NewInlineKeyboardButtonData("❓ Помощь", "help"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("🎁 Реферальная программа", "referral"),
+			tgbotapi.NewInlineKeyboardButtonData("🎁 Партнёрская программа", "referral"),
 		),
 	)
 
@@ -363,7 +363,7 @@ func (b *Bot) referralLink(telegramID int64) string {
 
 // handleReferral takes telegramID/chatID directly, not *tgbotapi.Message —
 // same reason as handleStart/handleStatus/handleSubscribe: the "🎁
-// Реферальная программа" button on /start triggers this from a callback,
+// Партнёрская программа" button on /start triggers this from a callback,
 // which has no real incoming message of the user's own to pass along.
 func (b *Bot) handleReferral(telegramID, chatID int64) {
 	user, err := b.db.GetByTelegramID(telegramID)
@@ -381,10 +381,11 @@ func (b *Bot) handleReferral(telegramID, chatID int64) {
 
 	link := b.referralLink(telegramID)
 	text := fmt.Sprintf(
-		"🎁 *Реферальная программа*\n\n"+
-			"Пригласите друга — когда он оплатит подписку (от 1 месяца), вы получите "+
-			"+%d дней, а он — бонусные +%d дней сверх оплаченного тарифа.\n\n"+
-			"Заработано дней: %d",
+		"🎁 *Партнёрская программа*\n\n"+
+			"Пригласите друга, когда он оплатит подписку по любому тарифу из доступных, вы получите "+
+			"%d дней, а он бонусные %d дней сверх оплаченного тарифа.\n\n"+
+			"Каждый месяц партнёр на 1 месте в топе получает 5000₽ — подробности в «Условия».\n\n"+
+			"Заработано дней в этом месяце: %d",
 		db.ReferralReferrerBonusDays, db.ReferralUserBonusDays, user.ReferralEarnedDays,
 	)
 
@@ -394,7 +395,8 @@ func (b *Bot) handleReferral(telegramID, chatID int64) {
 			tgbotapi.NewInlineKeyboardButtonData("Моя ссылка", "copy_ref"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
-			tgbotapi.NewInlineKeyboardButtonData("Мои рефералы", "my_referrals"),
+			tgbotapi.NewInlineKeyboardButtonData("Мои партнёры", "my_referrals"),
+			tgbotapi.NewInlineKeyboardButtonData("Место в топе", "referral_top"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
@@ -418,7 +420,7 @@ func (b *Bot) handleReferral(telegramID, chatID int64) {
 // first payment yet (see db.CreditReferralForPayment — the actual trigger
 // for the referrer's bonus) and whether they've used their free trial.
 // Takes telegramID/chatID directly, not *tgbotapi.Message — reached only
-// from the "Мои рефералы" button on /referral.
+// from the "Мои партнёры" button on /referral.
 func (b *Bot) handleMyReferrals(telegramID, chatID int64) {
 	referrals, err := b.db.GetReferralsForUser(telegramID)
 	if err != nil {
@@ -430,7 +432,7 @@ func (b *Bot) handleMyReferrals(telegramID, chatID int64) {
 	text := "Вы ещё никого не пригласили."
 	if len(referrals) > 0 {
 		lines := make([]string, 0, len(referrals)+1)
-		lines = append(lines, "👥 *Мои рефералы*")
+		lines = append(lines, "👥 *Мои партнёры*")
 		for _, r := range referrals {
 			status := "⏳ не оплатил"
 			if r.ReferralPaymentCredited {
@@ -459,6 +461,76 @@ func (b *Bot) handleMyReferrals(telegramID, chatID int64) {
 	reply.ReplyMarkup = keyboard
 	if _, err := b.api.Send(reply); err != nil {
 		log.Printf("bot: send my_referrals message: %v", err)
+	}
+}
+
+// referralTopSize is how many leaderboard rows handleReferralTop shows —
+// the monthly contest prize (see web/templates/referral.html) only cares
+// about 1st place, but showing the top 5 gives everyone near the top
+// something to see themselves close to.
+const referralTopSize = 5
+
+// handleReferralTop shows the top partners by ReferralEarnedDays — see
+// db.GetReferralLeaderboard for why that's a lifetime total, not a
+// month-scoped one, despite the contest text describing a monthly reset.
+// Takes telegramID/chatID directly, not *tgbotapi.Message — reached only
+// from the "Место в топе" button on /referral.
+func (b *Bot) handleReferralTop(telegramID, chatID int64) {
+	leaderboard, err := b.db.GetReferralLeaderboard()
+	if err != nil {
+		log.Printf("bot: get referral leaderboard: %v", err)
+		b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
+		return
+	}
+
+	text := "Пока никто не заработал бонусные дни за партнёров."
+	if len(leaderboard) > 0 {
+		myPosition := -1
+		for i, e := range leaderboard {
+			if e.TelegramID == telegramID {
+				myPosition = i + 1
+				break
+			}
+		}
+
+		top := leaderboard
+		if len(top) > referralTopSize {
+			top = top[:referralTopSize]
+		}
+
+		lines := make([]string, 0, len(top)+3)
+		lines = append(lines, "🏆 *Топ партнёров:*", "")
+		for i, e := range top {
+			suffix := ""
+			if e.TelegramID == telegramID {
+				suffix = " ← вы"
+			}
+			lines = append(lines, fmt.Sprintf(
+				"%d. [Партнёр #%d](tg://user?id=%d) — %d дней%s",
+				i+1, e.PartnerNumber, e.TelegramID, e.ReferralEarnedDays, suffix,
+			))
+		}
+
+		if myPosition > referralTopSize {
+			lines = append(lines, "", fmt.Sprintf(
+				"Ваше место: #%d (%d дней)", myPosition, leaderboard[myPosition-1].ReferralEarnedDays,
+			))
+		}
+
+		text = strings.Join(lines, "\n")
+	}
+
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("« Назад", "referral"),
+		),
+	)
+
+	reply := tgbotapi.NewMessage(chatID, text)
+	reply.ParseMode = tgbotapi.ModeMarkdown
+	reply.ReplyMarkup = keyboard
+	if _, err := b.api.Send(reply); err != nil {
+		log.Printf("bot: send referral_top message: %v", err)
 	}
 }
 
@@ -695,7 +767,7 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 				"/subscribe — подписка\n"+
 				"/status — статус\n"+
 				"/instruction — инструкция по установке\n"+
-				"/referral — реферальная программа\n"+
+				"/referral — партнёрская программа\n"+
 				"/privacy — политика конфиденциальности\n"+
 				"/terms — пользовательское соглашение")
 		reply.ReplyMarkup = keyboard
@@ -710,6 +782,8 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		b.handleReferral(cb.From.ID, cb.Message.Chat.ID)
 	case "my_referrals":
 		b.handleMyReferrals(cb.From.ID, cb.Message.Chat.ID)
+	case "referral_top":
+		b.handleReferralTop(cb.From.ID, cb.Message.Chat.ID)
 	case "copy_ref":
 		// Plain text, not sendMarkdown: Telegram auto-links a bare URL in
 		// plain messages regardless of parse mode, so this doesn't need
@@ -717,7 +791,7 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		// (oxy_proxybot, ref_<id>), which legacy Markdown would otherwise
 		// parse as an italic delimiter pair, splitting the link's own text.
 		link := b.referralLink(cb.From.ID)
-		text := fmt.Sprintf("📋 Ваша реферальная ссылка:\n\n%s", link)
+		text := fmt.Sprintf("📋 Ваша партнёрская ссылка:\n\n%s", link)
 
 		// t.me/share/url is Telegram's own share-sheet link — opening it
 		// (in Telegram or a browser) brings up Telegram's native forward
@@ -1083,10 +1157,20 @@ func (b *Bot) createPlategaSubscription(chatID int64, from *tgbotapi.User, month
 // web.Notifier.
 func (b *Bot) NotifyReferralBonus(telegramID int64, days int) error {
 	text := fmt.Sprintf(
-		"🎁 Ваш реферал оплатил подписку — начислено +%d дней!",
+		"🎁 Ваш партнёр оплатил подписку!\nНачислено %d дней!",
 		days,
 	)
 	_, err := b.api.Send(tgbotapi.NewMessage(telegramID, text))
+	return err
+}
+
+// NotifyReferredBonus tells a referred user their own welcome bonus days
+// were just credited, on their first real payment (see
+// db.CreditReferralForPayment, called from web.Handler.afterPaymentActivation
+// — the only place that calls NotifyReferredBonus). Implements web.Notifier.
+func (b *Bot) NotifyReferredBonus(userID int64, days int) error {
+	text := fmt.Sprintf("🎁 Вам начислено %d бонусных дней за первую оплату!", days)
+	_, err := b.api.Send(tgbotapi.NewMessage(userID, text))
 	return err
 }
 

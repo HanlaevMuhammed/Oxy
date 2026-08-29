@@ -38,8 +38,15 @@ type User struct {
 	ReferredBy                string
 	ReferralEarnedDays        int
 	ReferralPaymentCredited   bool
-	ExpiresAt                 time.Time
-	CreatedAt                 time.Time
+	// PartnerNumber is a permanent, sequentially-assigned identifier shown
+	// on the leaderboard in place of a display name (which this schema
+	// never stores) — 0 means not yet assigned. See
+	// CreditReferralForPayment for when it's assigned, and migrate for the
+	// one-time backfill of partners who earned days before this field
+	// existed.
+	PartnerNumber int
+	ExpiresAt     time.Time
+	CreatedAt     time.Time
 }
 
 // IsActive reports whether the user's subscription is currently valid.
@@ -118,6 +125,7 @@ CREATE TABLE IF NOT EXISTS users (
 	referred_by TEXT,
 	referral_earned_days INTEGER NOT NULL DEFAULT 0,
 	referral_payment_credited INTEGER NOT NULL DEFAULT 0,
+	partner_number INTEGER,
 	token_created_at DATETIME,
 	token_used_at DATETIME,
 	expires_at DATETIME,
@@ -151,6 +159,7 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 		{"referred_by", "TEXT"},
 		{"referral_earned_days", "INTEGER NOT NULL DEFAULT 0"},
 		{"referral_payment_credited", "INTEGER NOT NULL DEFAULT 0"},
+		{"partner_number", "INTEGER"},
 	}
 	for _, c := range columns {
 		_, err := d.conn.Exec(fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", c.name, c.definition))
@@ -167,6 +176,55 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 		return fmt.Errorf("backfill token_created_at: %w", err)
 	}
 
+	// One-time backfill for partners who already earned referral days
+	// before partner_number existed — without this they'd show up on the
+	// leaderboard as an unnumbered "Партнёр #0" until their next referral
+	// payment happens to trigger CreditReferralForPayment's own
+	// assignment. Numbered in signup order (by id), oldest first. Safe to
+	// run on every startup: the WHERE clause excludes anyone already
+	// numbered, so after the first run this matches zero rows.
+	if err := d.backfillPartnerNumbers(); err != nil {
+		return fmt.Errorf("backfill partner numbers: %w", err)
+	}
+
+	return nil
+}
+
+func (d *DB) backfillPartnerNumbers() error {
+	rows, err := d.conn.Query(
+		`SELECT telegram_id FROM users WHERE referral_earned_days > 0 AND partner_number IS NULL ORDER BY id ASC`,
+	)
+	if err != nil {
+		return err
+	}
+	var pending []int64
+	for rows.Next() {
+		var telegramID int64
+		if err := rows.Scan(&telegramID); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, telegramID)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	next, err := d.GetNextPartnerNumber()
+	if err != nil {
+		return err
+	}
+	for _, telegramID := range pending {
+		if _, err := d.conn.Exec(`UPDATE users SET partner_number = ? WHERE telegram_id = ?`, next, telegramID); err != nil {
+			return err
+		}
+		next++
+	}
 	return nil
 }
 
@@ -227,17 +285,18 @@ func (d *DB) MarkTokenUsed(telegramID int64) error {
 	return err
 }
 
-const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, referral_payment_credited, token_created_at, token_used_at, expires_at, created_at`
+const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, referral_payment_credited, partner_number, token_created_at, token_used_at, expires_at, created_at`
 
 func scanUser(row *sql.Row) (*User, error) {
 	var u User
 	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
 	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited int64
+	var partnerNumber sql.NullInt64
 	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
 
 	err := row.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
 		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
-		&referralPaymentCredited, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+		&referralPaymentCredited, &partnerNumber, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -257,6 +316,9 @@ func scanUser(row *sql.Row) (*User, error) {
 	u.ReferredBy = referredBy.String
 	u.ReferralEarnedDays = int(referralEarnedDays)
 	u.ReferralPaymentCredited = referralPaymentCredited != 0
+	if partnerNumber.Valid {
+		u.PartnerNumber = int(partnerNumber.Int64)
+	}
 	if subscriptionLastChargedAt.Valid {
 		u.SubscriptionLastChargedAt = subscriptionLastChargedAt.Time
 	}
@@ -517,10 +579,60 @@ func (d *DB) CreditReferralForPayment(userID int64) (referrerID int64, credited 
 		return 0, false, fmt.Errorf("update referral_earned_days for referrer %d: %w", referrerID, err)
 	}
 
+	// Assigned once, permanently, the first time this referrer earns any
+	// days at all — checked by partner_number IS NULL, not by whether
+	// referral_earned_days was previously 0, since that column resets
+	// monthly (see ResetReferralLeaderboard) and must not re-trigger a
+	// fresh number assignment for an existing partner.
+	var hasNumber sql.NullInt64
+	row := tx.QueryRow(`SELECT partner_number FROM users WHERE telegram_id = ?`, referrerID)
+	switch err := row.Scan(&hasNumber); {
+	case err == sql.ErrNoRows:
+		// referrerID isn't a real account (e.g. a fabricated ref_
+		// argument) — same tolerance extendExpiryTx already has for this.
+	case err != nil:
+		return 0, false, fmt.Errorf("check partner number for referrer %d: %w", referrerID, err)
+	case !hasNumber.Valid:
+		next, err := nextPartnerNumber(tx)
+		if err != nil {
+			return 0, false, fmt.Errorf("get next partner number: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE users SET partner_number = ? WHERE telegram_id = ?`, next, referrerID); err != nil {
+			return 0, false, fmt.Errorf("assign partner number to %d: %w", referrerID, err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return 0, false, err
 	}
 	return referrerID, true, nil
+}
+
+// queryRower is satisfied by both *sql.DB and *sql.Tx, so nextPartnerNumber
+// can run either standalone (GetNextPartnerNumber) or inside an existing
+// transaction (CreditReferralForPayment, for atomicity with the assignment
+// itself).
+type queryRower interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+func nextPartnerNumber(q queryRower) (int, error) {
+	var max sql.NullInt64
+	row := q.QueryRow(`SELECT MAX(partner_number) FROM users`)
+	if err := row.Scan(&max); err != nil {
+		return 0, err
+	}
+	if !max.Valid {
+		return 1, nil
+	}
+	return int(max.Int64) + 1, nil
+}
+
+// GetNextPartnerNumber returns the partner number that would be assigned
+// to a new partner right now — one more than the highest currently
+// assigned, or 1 if none have been assigned yet.
+func (d *DB) GetNextPartnerNumber() (int, error) {
+	return nextPartnerNumber(d.conn)
 }
 
 // DeletePeer clears the stored WireGuard peer material for a user without
@@ -663,4 +775,61 @@ func (d *DB) GetReferralsForUser(referrerTelegramID int64) ([]Referral, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// LeaderboardEntry is one row of the partner leaderboard — see
+// GetReferralLeaderboard.
+type LeaderboardEntry struct {
+	TelegramID         int64
+	ReferralEarnedDays int
+	// PartnerNumber is always > 0 for anyone appearing here: it's assigned
+	// (see CreditReferralForPayment) atomically with the very first
+	// referral_earned_days credit that gets a user onto this leaderboard
+	// at all, and the one-time migrate() backfill covers anyone who
+	// started earning before partner_number existed.
+	PartnerNumber int
+}
+
+// GetReferralLeaderboard returns every user with ReferralEarnedDays > 0,
+// ordered highest-first, for the bot's "Топ партнёров" screen (see
+// bot.handleReferralTop). Returns the full ranking rather than just a top
+// slice — the caller needs it to find where a user outside the visible
+// top N actually ranks, not just to render the top N itself.
+//
+// referral_earned_days is reset monthly by ResetReferralLeaderboard, so
+// this ranks on the current month's standings, not a lifetime total.
+func (d *DB) GetReferralLeaderboard() ([]LeaderboardEntry, error) {
+	rows, err := d.conn.Query(
+		`SELECT telegram_id, referral_earned_days, partner_number FROM users WHERE referral_earned_days > 0 ORDER BY referral_earned_days DESC`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []LeaderboardEntry
+	for rows.Next() {
+		var e LeaderboardEntry
+		var partnerNumber sql.NullInt64
+		if err := rows.Scan(&e.TelegramID, &e.ReferralEarnedDays, &partnerNumber); err != nil {
+			return nil, err
+		}
+		e.PartnerNumber = int(partnerNumber.Int64)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// ResetReferralLeaderboard zeroes referral_earned_days for every user,
+// starting a fresh ranking for the partner leaderboard's monthly contest
+// (see bot.handleReferralTop, web/templates/referral.html's contest rules).
+//
+// referral_earned_days is the same column /referral shows each user as
+// "Заработано дней" — this call makes that figure month-scoped by design,
+// not a lifetime total, since the contest and that display share one
+// column. Callers resetting on a monthly cadence should make sure that
+// display's label reflects this (see bot.handleReferral).
+func (d *DB) ResetReferralLeaderboard() error {
+	_, err := d.conn.Exec(`UPDATE users SET referral_earned_days = 0`)
+	return err
 }

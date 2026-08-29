@@ -54,6 +54,11 @@ type Notifier interface {
 	// just credited to their subscription — see
 	// db.CreditReferralForPayment, called from afterPaymentActivation.
 	NotifyReferralBonus(telegramID int64, days int) error
+
+	// NotifyReferredBonus tells userID (a referred user) that their own
+	// welcome bonus days were just credited on their first payment — see
+	// db.CreditReferralForPayment, called from afterPaymentActivation.
+	NotifyReferredBonus(userID int64, days int) error
 }
 
 // subscriptionChargeCooldown guards against double-crediting a recurring
@@ -164,6 +169,9 @@ func (h *Handler) afterPaymentActivation(userID int64, amount, months int, ref s
 	} else if credited && h.notifier != nil {
 		if err := h.notifier.NotifyReferralBonus(referrerID, db.ReferralReferrerBonusDays); err != nil {
 			log.Printf("web: notify referral bonus to %d: %v", referrerID, err)
+		}
+		if err := h.notifier.NotifyReferredBonus(userID, db.ReferralUserBonusDays); err != nil {
+			log.Printf("web: notify referred bonus to %d: %v", userID, err)
 		}
 	}
 

@@ -141,6 +141,12 @@ func main() {
 		go runVlessSync(syncCtx, vlessManager, database)
 	}
 
+	// Partner leaderboard contest resets monthly (see
+	// db.ResetReferralLeaderboard, web/templates/referral.html's rules).
+	// Always runs, independent of XRay/VLESS being configured.
+	resetCtx, stopReferralReset := context.WithCancel(context.Background())
+	go runReferralLeaderboardReset(resetCtx, database)
+
 	telegramBot, err := bot.New(bot.Config{
 		Token:             cfg.BotToken,
 		Domain:            cfg.Domain,
@@ -196,6 +202,8 @@ func main() {
 
 	telegramBot.Stop()
 
+	stopReferralReset()
+
 	if stopVlessSync != nil {
 		stopVlessSync()
 	}
@@ -240,6 +248,51 @@ func runVlessSync(ctx context.Context, vlessManager *vless.Manager, database *db
 			return
 		case <-ticker.C:
 			sync()
+		}
+	}
+}
+
+// runReferralLeaderboardReset zeroes the partner leaderboard's monthly
+// ranking (db.ResetReferralLeaderboard) once a day, but only takes effect
+// on the 1st of the month — checked immediately on startup and then once
+// per checkInterval, until ctx is cancelled.
+//
+// The startup check is deliberately gated the same way as the ticker, not
+// unconditional: this only runs once per process start, but a process can
+// restart many times a day (deploys, crashes), and an unconditional reset
+// on every restart would wipe the contest's standings constantly instead
+// of monthly. Checking "is it day 1" on both the startup call and every
+// tick, rather than tracking "have I already reset this month" in
+// separate persisted state, is sufficient: the reset itself
+// (UPDATE ... SET referral_earned_days = 0) is idempotent, so firing more
+// than once on the 1st itself (e.g. several restarts that day) changes
+// nothing further, and the day-1 condition can only ever be true on one
+// calendar day per month in the first place.
+func runReferralLeaderboardReset(ctx context.Context, database *db.DB) {
+	const checkInterval = 24 * time.Hour
+
+	resetIfFirstOfMonth := func() {
+		if time.Now().Day() != 1 {
+			return
+		}
+		if err := database.ResetReferralLeaderboard(); err != nil {
+			log.Printf("warning: reset referral leaderboard failed: %v", err)
+			return
+		}
+		log.Println("referral leaderboard reset for new month")
+	}
+
+	resetIfFirstOfMonth()
+
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			resetIfFirstOfMonth()
 		}
 	}
 }
