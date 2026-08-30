@@ -1195,6 +1195,23 @@ func (b *Bot) SendActivationNotification(userID int64, amount, months int, ref s
 	return err
 }
 
+// SendAdminAlert delivers a monitoring/security alert straight to
+// cfg.AdminTelegramID — implements admin.Alerter, so the admin package's
+// monitoring goroutine and security middleware can notify the operator
+// without importing the bot package. A zero AdminTelegramID (not
+// configured) is treated as "alerts disabled", not an error, since a
+// freshly deployed server with no admin_telegram_id set shouldn't crash
+// the monitoring loop.
+func (b *Bot) SendAdminAlert(text string) error {
+	if b.cfg.AdminTelegramID == 0 {
+		return nil
+	}
+	msg := tgbotapi.NewMessage(b.cfg.AdminTelegramID, "🚨 "+text)
+	msg.ParseMode = tgbotapi.ModeMarkdown
+	_, err := b.api.Send(msg)
+	return err
+}
+
 // OfferAutoRenew asks the user, right after a one-time payment confirms,
 // whether they'd like to switch to Platega recurring billing for future
 // renewals. Implements web.Notifier.

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -12,8 +14,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"golang.org/x/crypto/bcrypt"
 	"gopkg.in/yaml.v3"
 
+	"oxy/admin"
 	"oxy/bot"
 	"oxy/db"
 	"oxy/vless"
@@ -86,6 +91,32 @@ type Config struct {
 		Flag   string `yaml:"flag"`
 		Status string `yaml:"status"`
 	} `yaml:"exits"`
+
+	// Admin panel (see admin/) — /admin, email+password then an emailed
+	// 6-digit code. AdminPasswordHash is a bcrypt hash, never the plaintext
+	// password — generate one with: ./oxy -hash-password
+	AdminEmail        string `yaml:"admin_email"`
+	AdminPasswordHash string `yaml:"admin_password_hash"`
+	SMTPHost          string `yaml:"smtp_host"`
+	SMTPPort          string `yaml:"smtp_port"`
+	SMTPUser          string `yaml:"smtp_user"`
+	SMTPPass          string `yaml:"smtp_pass"`
+	SMTPFrom          string `yaml:"smtp_from"`
+
+	// Server monitoring (see admin/monitor.go, cmd/metrics-agent) — every
+	// entry in MonitoredServers is polled every 60s at
+	// http://<host>:<MetricsPort>/metrics unless Enabled is false (e.g. a
+	// broken location, kept in the list rather than deleted so re-enabling
+	// it later is a one-line change). MetricsToken must match the -token
+	// (or $METRICS_TOKEN) the metrics-agent binary on each server was
+	// started with — the same token is shared by every server.
+	MetricsPort      string `yaml:"metrics_port"`
+	MetricsToken     string `yaml:"metrics_token"`
+	MonitoredServers []struct {
+		Name    string `yaml:"name"`
+		Host    string `yaml:"host"`
+		Enabled bool   `yaml:"enabled"`
+	} `yaml:"monitored_servers"`
 }
 
 // exitLocations converts cfg.Exits (an unordered YAML map) into a stably-
@@ -124,6 +155,17 @@ func exitLocations(exits map[string]struct {
 	return out
 }
 
+// metricsURL builds the metrics-agent URL for a server, or "" if either
+// piece is unconfigured — admin.Handler treats an empty URL as "don't
+// monitor this server" rather than an error, so a server left unconfigured
+// just doesn't appear in metrics/alerts instead of crashing the loop.
+func metricsURL(host, port string) string {
+	if host == "" || port == "" {
+		return ""
+	}
+	return "http://" + host + ":" + port + "/metrics"
+}
+
 func loadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -136,7 +178,36 @@ func loadConfig(path string) (*Config, error) {
 	return &cfg, nil
 }
 
+// hashPasswordCLI implements `./oxy -hash-password`: prompts for a
+// password on stdin and prints its bcrypt hash, for pasting into
+// config.yaml's admin_password_hash. Reads the password in plain text
+// (no terminal echo suppression) rather than pulling in golang.org/x/term
+// for a one-time local setup step — clear your terminal scrollback
+// afterward if that matters in your environment.
+func hashPasswordCLI() {
+	fmt.Print("Enter admin password: ")
+	scanner := bufio.NewScanner(os.Stdin)
+	if !scanner.Scan() {
+		log.Fatalf("read password: %v", scanner.Err())
+	}
+	password := strings.TrimSpace(scanner.Text())
+	if password == "" {
+		log.Fatal("password must not be empty")
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		log.Fatalf("hash password: %v", err)
+	}
+	fmt.Printf("\nadmin_password_hash: \"%s\"\n", hash)
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "-hash-password" {
+		hashPasswordCLI()
+		return
+	}
+
 	cfg, err := loadConfig("config.yaml")
 	if err != nil {
 		log.Fatalf("load config: %v", err)
@@ -245,9 +316,46 @@ func main() {
 		log.Fatalf("init web handler: %v", err)
 	}
 
+	monitoredServers := make([]admin.ServerMonitoring, 0, len(cfg.MonitoredServers))
+	for _, s := range cfg.MonitoredServers {
+		monitoredServers = append(monitoredServers, admin.ServerMonitoring{
+			Name:       s.Name,
+			Host:       s.Host,
+			MetricsURL: metricsURL(s.Host, cfg.MetricsPort),
+			Enabled:    s.Enabled,
+		})
+	}
+
+	adminHandler, err := admin.NewHandler(database, wgManager, vlessManager, telegramBot, admin.Config{
+		AdminEmail:        cfg.AdminEmail,
+		AdminPasswordHash: cfg.AdminPasswordHash,
+		SMTPHost:          cfg.SMTPHost,
+		SMTPPort:          cfg.SMTPPort,
+		SMTPUser:          cfg.SMTPUser,
+		SMTPPass:          cfg.SMTPPass,
+		SMTPFrom:          cfg.SMTPFrom,
+		Servers:           monitoredServers,
+		MetricsToken:      cfg.MetricsToken,
+	}, "admin/templates")
+	if err != nil {
+		log.Fatalf("init admin handler: %v", err)
+	}
+
+	monitorCtx, cancelMonitor := context.WithCancel(context.Background())
+	go adminHandler.StartMonitoring(monitorCtx)
+	log.Println("server monitoring started")
+
+	// SecurityMiddleware (ban list + rate limit) applies to everything —
+	// the public site/API and the admin panel alike — so it has to sit on
+	// a router in front of both, not inside either one individually.
+	router := chi.NewRouter()
+	router.Use(adminHandler.SecurityMiddleware)
+	router.Mount("/admin", adminHandler.Routes())
+	router.Mount("/", handler.Routes())
+
 	srv := &http.Server{
 		Addr:    ":" + cfg.ListenPort,
-		Handler: handler.Routes(),
+		Handler: router,
 	}
 
 	go func() {
@@ -263,6 +371,7 @@ func main() {
 
 	log.Println("shutting down...")
 
+	cancelMonitor()
 	telegramBot.Stop()
 
 	stopReferralReset()

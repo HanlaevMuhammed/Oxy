@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Код подтверждения — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page" style="max-width:360px; padding-top:80px;">
+		<div class="card">
+			<div class="card-title">Код из письма</div>
+			<p class="muted" style="margin-top:0;">Мы отправили 6-значный код на почту администратора. Введите его ниже.</p>
+			{{if .Error}}<div class="error">{{.Error}}</div>{{end}}
+			<form method="post" action="/admin/verify">
+				<div style="margin-bottom:14px;">
+					<input class="field mono" type="text" name="code" placeholder="000000" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autofocus style="letter-spacing:.3em; text-align:center; font-size:20px;">
+				</div>
+				<button class="btn" type="submit" style="width:100%;">Подтвердить</button>
+			</form>
+		</div>
+	</div>
+</body>
+
+</html>

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Alerts — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Журнал алертов</h1>
+
+		<div class="card">
+			{{if .Alerts}}
+			<table>
+				<tr><th>Время</th><th>Уровень</th><th>Сообщение</th></tr>
+				{{range .Alerts}}
+				<tr>
+					<td class="mono muted">{{.CreatedAt.Format "02.01.2006 15:04:05"}}</td>
+					<td><span class="badge {{.Severity}}">{{.Severity}}</span></td>
+					<td>{{.Message}}</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Алертов пока не было.</p>
+			{{end}}
+		</div>
+	</div>
+</body>
+
+</html>

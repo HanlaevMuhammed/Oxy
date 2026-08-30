@@ -1,0 +1,50 @@
+{{define "adminStyle"}}
+<style>
+	:root { --bg:#000; --card:#0a0a0a; --border:#333; --text:#fff; --muted:#888; --ok:#6c6; --warn:#dd6; --crit:#c66; --font:"Helvetica Neue",Helvetica,Arial,sans-serif; --mono:"SF Mono","SFMono-Regular",ui-monospace,Menlo,Consolas,monospace; }
+	* { box-sizing:border-box; }
+	body { margin:0; background:var(--bg); color:var(--text); font-family:var(--font); font-size:14px; line-height:1.5; }
+	.page { max-width:1000px; margin:0 auto; padding:20px; }
+	nav.admin-nav { display:flex; gap:18px; flex-wrap:wrap; align-items:center; padding-bottom:16px; border-bottom:1px solid var(--border); margin-bottom:20px; }
+	nav.admin-nav a { color:var(--muted); text-decoration:none; font-size:13px; font-weight:700; text-transform:uppercase; letter-spacing:.04em; }
+	nav.admin-nav a:hover { color:var(--text); }
+	nav.admin-nav form { margin-left:auto; }
+	h1 { font-size:18px; margin:0 0 16px; }
+	.card { background:var(--card); border:1px solid var(--border); padding:16px; margin-bottom:16px; }
+	.card-title { font-size:12px; font-weight:700; color:var(--muted); text-transform:uppercase; letter-spacing:.05em; margin-bottom:12px; }
+	table { width:100%; border-collapse:collapse; font-size:13px; }
+	th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:middle; }
+	th { color:var(--muted); font-weight:700; text-transform:uppercase; font-size:11px; }
+	tr:last-child td { border-bottom:none; }
+	.btn { display:inline-flex; align-items:center; justify-content:center; padding:8px 14px; border:1px solid var(--text); background:transparent; color:var(--text); font-family:var(--font); font-size:13px; font-weight:700; cursor:pointer; text-decoration:none; white-space:nowrap; }
+	.btn:hover { background:var(--text); color:var(--bg); }
+	.btn-danger { border-color:var(--crit); color:var(--crit); }
+	.btn-danger:hover { background:var(--crit); color:#000; }
+	input.field { background:var(--bg); border:1px solid var(--border); color:var(--text); padding:10px; font-family:var(--font); font-size:14px; width:100%; }
+	.stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:12px; margin-bottom:20px; }
+	.stat { background:var(--card); border:1px solid var(--border); padding:16px; }
+	.stat .value { font-size:24px; font-weight:700; }
+	.stat .label { color:var(--muted); font-size:11px; text-transform:uppercase; letter-spacing:.05em; margin-top:4px; }
+	.badge { display:inline-block; padding:2px 8px; font-size:11px; font-weight:700; text-transform:uppercase; border:1px solid currentColor; }
+	.badge.ok { color:var(--ok); } .badge.warn { color:var(--warn); } .badge.crit, .badge.critical, .badge.security { color:var(--crit); }
+	.error { color:var(--crit); margin-bottom:12px; font-size:13px; }
+	.muted { color:var(--muted); }
+	.mono { font-family:var(--mono); }
+	form.inline { display:inline; margin:0; }
+	.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+</style>
+{{end}}
+
+{{define "adminNav"}}
+<nav class="admin-nav">
+	<a href="/admin">Dashboard</a>
+	<a href="/admin/users">Users</a>
+	<a href="/admin/payments">Payments</a>
+	<a href="/admin/metrics">Metrics</a>
+	<a href="/admin/alerts">Alerts</a>
+	<a href="/admin/security">Security</a>
+	<form method="post" action="/admin/logout">
+		<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+		<button class="btn" type="submit">Выйти</button>
+	</form>
+</nav>
+{{end}}

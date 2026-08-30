@@ -150,6 +150,51 @@ CREATE TABLE IF NOT EXISTS vless_locations (
 	uuid TEXT NOT NULL,
 	PRIMARY KEY (telegram_id, location)
 );
+
+CREATE TABLE IF NOT EXISTS payment_history (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	telegram_id INTEGER NOT NULL,
+	amount INTEGER NOT NULL,
+	months INTEGER NOT NULL,
+	ref TEXT NOT NULL,
+	method TEXT NOT NULL,
+	status TEXT NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS admin_login_attempts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	ip TEXT NOT NULL,
+	email TEXT NOT NULL,
+	success INTEGER NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS banned_ips (
+	ip TEXT PRIMARY KEY,
+	reason TEXT NOT NULL DEFAULT '',
+	banned_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS server_metrics (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	server TEXT NOT NULL,
+	reachable INTEGER NOT NULL,
+	cpu_percent REAL NOT NULL DEFAULT 0,
+	ram_percent REAL NOT NULL DEFAULT 0,
+	disk_percent REAL NOT NULL DEFAULT 0,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	severity TEXT NOT NULL,
+	message TEXT NOT NULL,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_server_metrics_server_created ON server_metrics(server, created_at);
+CREATE INDEX IF NOT EXISTS idx_admin_login_attempts_ip_created ON admin_login_attempts(ip, created_at);
 `
 	if _, err := d.conn.Exec(schema); err != nil {
 		return err
@@ -253,6 +298,18 @@ func (d *DB) backfillPartnerNumbers() error {
 		next++
 	}
 	return nil
+}
+
+// sqliteTime formats t the way SQLite's own CURRENT_TIMESTAMP does
+// ("2006-01-02 15:04:05", UTC) — required before binding a time.Time into
+// any "created_at >= ?"-style comparison. modernc.org/sqlite serializes a
+// bound time.Time parameter differently (RFC3339-ish, with a "T" and
+// timezone offset) than what CURRENT_TIMESTAMP actually stores, and since
+// SQLite compares DATETIME values as plain text unless told otherwise, the
+// mismatched formats silently compare unequal — not an error, just wrong
+// results.
+func sqliteTime(t time.Time) string {
+	return t.UTC().Format("2006-01-02 15:04:05")
 }
 
 func generateToken() (string, error) {
@@ -931,4 +988,467 @@ func (d *DB) GetReferralLeaderboard() ([]LeaderboardEntry, error) {
 func (d *DB) ResetReferralLeaderboard() error {
 	_, err := d.conn.Exec(`UPDATE users SET referral_earned_days = 0`)
 	return err
+}
+
+// --- Admin panel: payment history ---------------------------------------
+
+// Payment is a permanent record of a completed (or failed) transaction,
+// for the admin panel's payment history — distinct from platega_payments,
+// which is a short-lived pending-payment record deleted once claimed (see
+// TakePlategaPayment) and was never meant to double as a durable ledger.
+type Payment struct {
+	ID         int64
+	TelegramID int64
+	Amount     int
+	Months     int
+	Ref        string
+	Method     string
+	Status     string
+	CreatedAt  time.Time
+}
+
+// RecordPayment appends a permanent row to the payment history — called
+// alongside the existing payments.log line (see web.Handler.logPayment),
+// not instead of it.
+func (d *DB) RecordPayment(telegramID int64, amount, months int, ref, method, status string) error {
+	_, err := d.conn.Exec(
+		`INSERT INTO payment_history (telegram_id, amount, months, ref, method, status) VALUES (?, ?, ?, ?, ?, ?)`,
+		telegramID, amount, months, ref, method, status,
+	)
+	return err
+}
+
+// ListPayments returns the most recent payments, newest first.
+func (d *DB) ListPayments(limit, offset int) ([]Payment, error) {
+	rows, err := d.conn.Query(
+		`SELECT id, telegram_id, amount, months, ref, method, status, created_at
+		 FROM payment_history ORDER BY id DESC LIMIT ? OFFSET ?`,
+		limit, offset,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Payment
+	for rows.Next() {
+		var p Payment
+		if err := rows.Scan(&p.ID, &p.TelegramID, &p.Amount, &p.Months, &p.Ref, &p.Method, &p.Status, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// CountPayments returns the total number of recorded payments, for
+// pagination.
+func (d *DB) CountPayments() (int, error) {
+	var n int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM payment_history`).Scan(&n)
+	return n, err
+}
+
+// SumRevenue returns the total amount of "success"-status payments
+// recorded since the given time (pass the zero time for all-time revenue).
+func (d *DB) SumRevenue(since time.Time) (int, error) {
+	var total sql.NullInt64
+	err := d.conn.QueryRow(
+		`SELECT SUM(amount) FROM payment_history WHERE status = 'success' AND created_at >= ?`,
+		sqliteTime(since),
+	).Scan(&total)
+	return int(total.Int64), err
+}
+
+// --- Admin panel: dashboard counts ---------------------------------------
+
+// CountUsers returns the total number of registered accounts.
+func (d *DB) CountUsers() (int, error) {
+	var n int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&n)
+	return n, err
+}
+
+// CountActiveUsers returns the number of accounts with a currently valid
+// subscription.
+func (d *DB) CountActiveUsers() (int, error) {
+	// Counted in Go (via User.IsActive's own comparison), not a SQL
+	// "expires_at > ?": unlike the CURRENT_TIMESTAMP-populated columns
+	// sqliteTime exists for, expires_at is set via a directly-bound
+	// time.Time (see UpdateExpiry), whose stored text format isn't
+	// guaranteed to compare correctly against a formatted SQL parameter —
+	// matches how the rest of this codebase already treats expiry
+	// (User.IsActive, User.DaysLeft) as a Go-side comparison, never a SQL
+	// one.
+	rows, err := d.conn.Query(`SELECT expires_at FROM users WHERE expires_at IS NOT NULL`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	now := time.Now()
+	count := 0
+	for rows.Next() {
+		var expiresAt sql.NullTime
+		if err := rows.Scan(&expiresAt); err != nil {
+			return 0, err
+		}
+		if expiresAt.Valid && expiresAt.Time.After(now) {
+			count++
+		}
+	}
+	return count, rows.Err()
+}
+
+// --- Admin panel: user search/management ----------------------------------
+
+// SearchUsers finds accounts matching query — an exact Telegram ID if query
+// parses as one, otherwise a case-insensitive substring match against
+// email. Empty query returns the most recently created accounts, for
+// browsing without searching for anything specific.
+func (d *DB) SearchUsers(query string, limit int) ([]User, error) {
+	var rows *sql.Rows
+	var err error
+
+	switch {
+	case query == "":
+		rows, err = d.conn.Query(`SELECT `+userColumns+` FROM users ORDER BY id DESC LIMIT ?`, limit)
+	default:
+		var telegramID int64
+		if _, scanErr := fmt.Sscanf(query, "%d", &telegramID); scanErr == nil && fmt.Sprint(telegramID) == query {
+			rows, err = d.conn.Query(`SELECT `+userColumns+` FROM users WHERE telegram_id = ? LIMIT ?`, telegramID, limit)
+		} else {
+			rows, err = d.conn.Query(`SELECT `+userColumns+` FROM users WHERE email IS NOT NULL AND lower(email) LIKE lower(?) ORDER BY id DESC LIMIT ?`,
+				"%"+query+"%", limit)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []User
+	for rows.Next() {
+		u, err := scanUserRows(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *u)
+	}
+	return out, rows.Err()
+}
+
+// scanUserRows mirrors scanUser but reads from *sql.Rows (used by queries
+// returning multiple users) instead of the single-row *sql.Row.
+func scanUserRows(rows *sql.Rows) (*User, error) {
+	var u User
+	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
+	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited int64
+	var partnerNumber sql.NullInt64
+	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
+
+	err := rows.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
+		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
+		&referralPaymentCredited, &partnerNumber, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+	if err != nil {
+		return nil, err
+	}
+
+	u.Config = config.String
+	u.ClientIP = clientIP.String
+	u.ClientPrivateKey = privKey.String
+	u.ClientPublicKey = pubKey.String
+	u.AutoRenew = autoRenew != 0
+	u.Email = email.String
+	u.TrialUsed = trialUsed != 0
+	u.SubscriptionID = subscriptionID.String
+	u.VlessUUID = vlessUUID.String
+	u.ReferredBy = referredBy.String
+	u.ReferralEarnedDays = int(referralEarnedDays)
+	u.ReferralPaymentCredited = referralPaymentCredited != 0
+	if partnerNumber.Valid {
+		u.PartnerNumber = int(partnerNumber.Int64)
+	}
+	if subscriptionLastChargedAt.Valid {
+		u.SubscriptionLastChargedAt = subscriptionLastChargedAt.Time
+	}
+	if tokenCreatedAt.Valid {
+		u.TokenCreatedAt = tokenCreatedAt.Time
+	}
+	if tokenUsedAt.Valid {
+		u.TokenUsedAt = tokenUsedAt.Time
+	}
+	if expiresAt.Valid {
+		u.ExpiresAt = expiresAt.Time
+	}
+	if createdAt.Valid {
+		u.CreatedAt = createdAt.Time
+	}
+	return &u, nil
+}
+
+// ExtendSubscription adds days to a user's current expiry — from now if
+// they're already expired, otherwise stacked onto their remaining time,
+// matching how a normal paid renewal already stacks (see
+// payment.ActivateSubscription).
+func (d *DB) ExtendSubscription(telegramID int64, days int) error {
+	user, err := d.GetByTelegramID(telegramID)
+	if err != nil {
+		return err
+	}
+	if user == nil {
+		return fmt.Errorf("user %d not found", telegramID)
+	}
+	base := time.Now()
+	if user.IsActive() {
+		base = user.ExpiresAt
+	}
+	return d.UpdateExpiry(telegramID, base.AddDate(0, 0, days))
+}
+
+// RevokeSubscription immediately ends a user's subscription by setting
+// their expiry into the past, without touching their WireGuard/VLESS peer
+// material — a revoked user who's later re-extended keeps the same config
+// rather than needing a fresh one.
+func (d *DB) RevokeSubscription(telegramID int64) error {
+	return d.UpdateExpiry(telegramID, time.Now().Add(-time.Hour))
+}
+
+// --- Admin panel: security (login attempts, IP bans) ----------------------
+
+// RecordLoginAttempt logs one admin-login attempt, successful or not, for
+// suspicious-activity detection (see RecentFailedLogins).
+func (d *DB) RecordLoginAttempt(ip, email string, success bool) error {
+	value := 0
+	if success {
+		value = 1
+	}
+	_, err := d.conn.Exec(
+		`INSERT INTO admin_login_attempts (ip, email, success) VALUES (?, ?, ?)`,
+		ip, email, value,
+	)
+	return err
+}
+
+// RecentFailedLogins counts failed admin-login attempts from ip since the
+// given time — used to flag/alert on brute-force attempts against
+// /admin/login.
+func (d *DB) RecentFailedLogins(ip string, since time.Time) (int, error) {
+	var n int
+	err := d.conn.QueryRow(
+		`SELECT COUNT(*) FROM admin_login_attempts WHERE ip = ? AND success = 0 AND created_at >= ?`,
+		ip, sqliteTime(since),
+	).Scan(&n)
+	return n, err
+}
+
+// LoginAttempt is one row from admin_login_attempts, for the security page.
+type LoginAttempt struct {
+	IP        string
+	Email     string
+	Success   bool
+	CreatedAt time.Time
+}
+
+// RecentLoginAttempts returns the most recent admin-login attempts, newest
+// first, for the security page's audit view.
+func (d *DB) RecentLoginAttempts(limit int) ([]LoginAttempt, error) {
+	rows, err := d.conn.Query(
+		`SELECT ip, email, success, created_at FROM admin_login_attempts ORDER BY id DESC LIMIT ?`, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []LoginAttempt
+	for rows.Next() {
+		var a LoginAttempt
+		var success int64
+		if err := rows.Scan(&a.IP, &a.Email, &success, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		a.Success = success != 0
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// BannedIP is one row from banned_ips.
+type BannedIP struct {
+	IP       string
+	Reason   string
+	BannedAt time.Time
+}
+
+// BanIP blocks an IP from reaching the site/API entirely (see
+// admin.Handler.SecurityMiddleware) — INSERT OR REPLACE so re-banning an
+// already-banned IP just updates the reason/timestamp rather than erroring.
+func (d *DB) BanIP(ip, reason string) error {
+	_, err := d.conn.Exec(
+		`INSERT OR REPLACE INTO banned_ips (ip, reason, banned_at) VALUES (?, ?, ?)`,
+		ip, reason, time.Now(),
+	)
+	return err
+}
+
+// UnbanIP removes an IP from the ban list. Unbanning an IP that isn't
+// banned is a no-op, not an error.
+func (d *DB) UnbanIP(ip string) error {
+	_, err := d.conn.Exec(`DELETE FROM banned_ips WHERE ip = ?`, ip)
+	return err
+}
+
+// IsBanned reports whether ip is currently on the ban list.
+func (d *DB) IsBanned(ip string) (bool, error) {
+	var n int
+	err := d.conn.QueryRow(`SELECT COUNT(*) FROM banned_ips WHERE ip = ?`, ip).Scan(&n)
+	return n > 0, err
+}
+
+// ListBannedIPs returns every currently banned IP, newest first.
+func (d *DB) ListBannedIPs() ([]BannedIP, error) {
+	rows, err := d.conn.Query(`SELECT ip, reason, banned_at FROM banned_ips ORDER BY banned_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []BannedIP
+	for rows.Next() {
+		var b BannedIP
+		if err := rows.Scan(&b.IP, &b.Reason, &b.BannedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// --- Admin panel: server metrics & alerts ---------------------------------
+
+// ServerMetric is one CPU/RAM/disk sample for one server, taken by the
+// monitoring goroutine (see admin.Handler.pollServer).
+type ServerMetric struct {
+	Server      string
+	Reachable   bool
+	CPUPercent  float64
+	RAMPercent  float64
+	DiskPercent float64
+	CreatedAt   time.Time
+}
+
+// RecordMetric stores one metrics sample. Called every 60s per server by
+// the monitoring goroutine, so this table grows without bound over time —
+// see PruneMetrics for the retention cleanup that keeps it in check.
+func (d *DB) RecordMetric(m ServerMetric) error {
+	reachable := 0
+	if m.Reachable {
+		reachable = 1
+	}
+	_, err := d.conn.Exec(
+		`INSERT INTO server_metrics (server, reachable, cpu_percent, ram_percent, disk_percent) VALUES (?, ?, ?, ?, ?)`,
+		m.Server, reachable, m.CPUPercent, m.RAMPercent, m.DiskPercent,
+	)
+	return err
+}
+
+// PruneMetrics deletes metric samples older than the given cutoff, so
+// server_metrics (written to every 60s, forever, by the monitoring
+// goroutine) doesn't grow unbounded on a long-running server.
+func (d *DB) PruneMetrics(olderThan time.Time) error {
+	_, err := d.conn.Exec(`DELETE FROM server_metrics WHERE created_at < ?`, sqliteTime(olderThan))
+	return err
+}
+
+// LatestMetrics returns the most recent sample for every server that has
+// at least one, keyed by server name — for the dashboard/metrics page's
+// "current status" view.
+func (d *DB) LatestMetrics() (map[string]ServerMetric, error) {
+	rows, err := d.conn.Query(`
+		SELECT server, reachable, cpu_percent, ram_percent, disk_percent, created_at
+		FROM server_metrics sm
+		WHERE created_at = (SELECT MAX(created_at) FROM server_metrics WHERE server = sm.server)
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]ServerMetric)
+	for rows.Next() {
+		var m ServerMetric
+		var reachable int64
+		if err := rows.Scan(&m.Server, &reachable, &m.CPUPercent, &m.RAMPercent, &m.DiskPercent, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		m.Reachable = reachable != 0
+		out[m.Server] = m
+	}
+	return out, rows.Err()
+}
+
+// MetricHistory returns the most recent samples for one server, newest
+// first, for a simple recent-history view on the metrics page.
+func (d *DB) MetricHistory(server string, limit int) ([]ServerMetric, error) {
+	rows, err := d.conn.Query(
+		`SELECT server, reachable, cpu_percent, ram_percent, disk_percent, created_at
+		 FROM server_metrics WHERE server = ? ORDER BY id DESC LIMIT ?`,
+		server, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ServerMetric
+	for rows.Next() {
+		var m ServerMetric
+		var reachable int64
+		if err := rows.Scan(&m.Server, &reachable, &m.CPUPercent, &m.RAMPercent, &m.DiskPercent, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		m.Reachable = reachable != 0
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// Alert is one row from the alerts log.
+type Alert struct {
+	ID        int64
+	Severity  string
+	Message   string
+	CreatedAt time.Time
+}
+
+// RecordAlert logs one alert (e.g. "ENTRY unreachable", "EXIT disk 92%")
+// for the admin panel's alerts page — recorded regardless of whether the
+// Telegram notification for it succeeds, so the log is a complete record
+// even if the bot/Telegram API is briefly unavailable.
+func (d *DB) RecordAlert(severity, message string) error {
+	_, err := d.conn.Exec(
+		`INSERT INTO alerts (severity, message) VALUES (?, ?)`,
+		severity, message,
+	)
+	return err
+}
+
+// ListAlerts returns the most recent alerts, newest first.
+func (d *DB) ListAlerts(limit int) ([]Alert, error) {
+	rows, err := d.conn.Query(`SELECT id, severity, message, created_at FROM alerts ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Alert
+	for rows.Next() {
+		var a Alert
+		if err := rows.Scan(&a.ID, &a.Severity, &a.Message, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
 }

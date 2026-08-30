@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>User {{.User.TelegramID}} — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Пользователь {{.User.TelegramID}}</h1>
+
+		<div class="card">
+			<div class="card-title">Данные</div>
+			<table>
+				<tr><td class="muted">Telegram ID</td><td class="mono">{{.User.TelegramID}}</td></tr>
+				<tr><td class="muted">Email</td><td>{{if .User.Email}}{{.User.Email}}{{else}}<span class="muted">—</span>{{end}}</td></tr>
+				<tr><td class="muted">Статус</td><td>{{if .User.IsActive}}<span class="badge ok">активна ({{.User.DaysLeft}} дн.)</span>{{else}}<span class="badge crit">неактивна</span>{{end}}</td></tr>
+				<tr><td class="muted">Истекает</td><td class="mono">{{if .User.ExpiresAt.IsZero}}<span class="muted">—</span>{{else}}{{.User.ExpiresAt.Format "02.01.2006 15:04"}}{{end}}</td></tr>
+				<tr><td class="muted">Автопродление (Platega)</td><td>{{if .User.SubscriptionID}}<span class="badge ok">вкл</span> <span class="mono muted">{{.User.SubscriptionID}}</span>{{else}}<span class="muted">выкл</span>{{end}}</td></tr>
+				<tr><td class="muted">Пробный период использован</td><td>{{if .User.TrialUsed}}да{{else}}нет{{end}}</td></tr>
+				<tr><td class="muted">WireGuard IP</td><td class="mono">{{if .User.ClientIP}}{{.User.ClientIP}}{{else}}<span class="muted">не выдан</span>{{end}}</td></tr>
+				<tr><td class="muted">VLESS UUID</td><td class="mono">{{if .User.VlessUUID}}{{.User.VlessUUID}}{{else}}<span class="muted">не выдан</span>{{end}}</td></tr>
+				<tr><td class="muted">Аккаунт создан</td><td class="mono">{{.User.CreatedAt.Format "02.01.2006 15:04"}}</td></tr>
+			</table>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Продлить подписку</div>
+			<form method="post" action="/admin/users/{{.User.TelegramID}}/extend" class="row">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+				<input class="field" type="number" name="days" min="1" value="30" style="max-width:120px;">
+				<span class="muted">дней</span>
+				<button class="btn" type="submit">Продлить</button>
+			</form>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Действия</div>
+			<div class="row">
+				<form method="post" action="/admin/users/{{.User.TelegramID}}/reset" class="inline">
+					<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+					<button class="btn" type="submit" onclick="return confirm('Выдать новый конфиг взамен текущего?')">Сбросить конфиг</button>
+				</form>
+				<form method="post" action="/admin/users/{{.User.TelegramID}}/revoke" class="inline">
+					<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+					<button class="btn btn-danger" type="submit" onclick="return confirm('Немедленно завершить подписку этого пользователя?')">Отозвать подписку</button>
+				</form>
+			</div>
+		</div>
+	</div>
+</body>
+
+</html>

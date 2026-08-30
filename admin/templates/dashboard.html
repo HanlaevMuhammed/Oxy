@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Dashboard — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Dashboard</h1>
+
+		<div class="stat-grid">
+			<div class="stat">
+				<div class="value">{{.TotalUsers}}</div>
+				<div class="label">Всего пользователей</div>
+			</div>
+			<div class="stat">
+				<div class="value">{{.ActiveUsers}}</div>
+				<div class="label">Активных подписок</div>
+			</div>
+			<div class="stat">
+				<div class="value">{{.RevenueMonth}}₽</div>
+				<div class="label">Доход за 30 дней</div>
+			</div>
+			<div class="stat">
+				<div class="value">{{.RevenueTotal}}₽</div>
+				<div class="label">Доход всего</div>
+			</div>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Состояние серверов</div>
+			<table>
+				<tr><th>Сервер</th><th>Статус</th><th>CPU</th><th>RAM</th><th>Диск</th></tr>
+				{{range .Servers}}
+				<tr>
+					<td>{{.Name}}{{if not .Enabled}} <span class="muted">(откл.)</span>{{end}}</td>
+					{{if not .Enabled}}
+						<td colspan="4" class="muted">мониторинг отключен</td>
+					{{else if .HasMetric}}
+						{{if .Metric.Reachable}}<td><span class="badge ok">online</span></td>{{else}}<td><span class="badge crit">down</span></td>{{end}}
+						<td>{{printf "%.0f" .Metric.CPUPercent}}%</td>
+						<td>{{printf "%.0f" .Metric.RAMPercent}}%</td>
+						<td>{{printf "%.0f" .Metric.DiskPercent}}%</td>
+					{{else}}
+						<td colspan="4" class="muted">нет данных</td>
+					{{end}}
+				</tr>
+				{{end}}
+			</table>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Последние алерты</div>
+			{{if .RecentAlerts}}
+			<table>
+				<tr><th>Время</th><th>Уровень</th><th>Сообщение</th></tr>
+				{{range .RecentAlerts}}
+				<tr>
+					<td class="mono muted">{{.CreatedAt.Format "02.01 15:04"}}</td>
+					<td><span class="badge {{.Severity}}">{{.Severity}}</span></td>
+					<td>{{.Message}}</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Алертов нет.</p>
+			{{end}}
+			<div style="margin-top:12px;"><a class="btn" href="/admin/alerts">Все алерты</a></div>
+		</div>
+	</div>
+</body>
+
+</html>

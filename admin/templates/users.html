@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Users — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Пользователи</h1>
+
+		<div class="card">
+			<form method="get" action="/admin/users" class="row">
+				<input class="field" type="text" name="q" value="{{.Query}}" placeholder="Telegram ID или email" style="max-width:320px;">
+				<button class="btn" type="submit">Найти</button>
+			</form>
+		</div>
+
+		<div class="card">
+			{{if .Users}}
+			<table>
+				<tr><th>Telegram ID</th><th>Email</th><th>Статус</th><th>Истекает</th><th>Автопродление</th><th></th></tr>
+				{{range .Users}}
+				<tr>
+					<td class="mono">{{.TelegramID}}</td>
+					<td>{{if .Email}}{{.Email}}{{else}}<span class="muted">—</span>{{end}}</td>
+					<td>{{if .IsActive}}<span class="badge ok">активна</span>{{else}}<span class="badge crit">неактивна</span>{{end}}</td>
+					<td class="mono">{{if .ExpiresAt.IsZero}}<span class="muted">—</span>{{else}}{{.ExpiresAt.Format "02.01.2006"}}{{end}}</td>
+					<td>{{if .SubscriptionID}}<span class="badge ok">вкл</span>{{else}}<span class="muted">выкл</span>{{end}}</td>
+					<td><a class="btn" href="/admin/users/{{.TelegramID}}">Открыть</a></td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Никого не найдено.</p>
+			{{end}}
+		</div>
+	</div>
+</body>
+
+</html>

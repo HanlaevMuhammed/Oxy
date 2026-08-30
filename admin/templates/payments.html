@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Payments — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>История платежей</h1>
+
+		<div class="card">
+			{{if .Payments}}
+			<table>
+				<tr><th>Время</th><th>Telegram ID</th><th>Сумма</th><th>Мес.</th><th>Способ</th><th>Статус</th><th>Ref</th></tr>
+				{{range .Payments}}
+				<tr>
+					<td class="mono muted">{{.CreatedAt.Format "02.01.2006 15:04"}}</td>
+					<td class="mono"><a href="/admin/users/{{.TelegramID}}">{{.TelegramID}}</a></td>
+					<td>{{.Amount}}₽</td>
+					<td>{{.Months}}</td>
+					<td>{{.Method}}</td>
+					<td>{{if eq .Status "success"}}<span class="badge ok">{{.Status}}</span>{{else}}<span class="badge crit">{{.Status}}</span>{{end}}</td>
+					<td class="mono muted">{{.Ref}}</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Платежей нет.</p>
+			{{end}}
+		</div>
+
+		<div class="row">
+			{{if gt .Page 1}}<a class="btn" href="/admin/payments?page={{.PagePrev}}">← Назад</a>{{end}}
+			<span class="muted">Страница {{.Page}}</span>
+			{{if .HasMore}}<a class="btn" href="/admin/payments?page={{.PageNext}}">Вперёд →</a>{{end}}
+		</div>
+	</div>
+</body>
+
+</html>

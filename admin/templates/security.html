@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Security — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Безопасность</h1>
+
+		<div class="card">
+			<div class="card-title">Заблокировать IP</div>
+			<form method="post" action="/admin/security/ban" class="row">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+				<input class="field" type="text" name="ip" placeholder="IP адрес" style="max-width:200px;" required>
+				<input class="field" type="text" name="reason" placeholder="Причина (необязательно)" style="max-width:280px;">
+				<button class="btn btn-danger" type="submit">Заблокировать</button>
+			</form>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Заблокированные IP</div>
+			{{if .BannedIPs}}
+			<table>
+				<tr><th>IP</th><th>Причина</th><th>Когда</th><th></th></tr>
+				{{range .BannedIPs}}
+				<tr>
+					<td class="mono">{{.IP}}</td>
+					<td>{{if .Reason}}{{.Reason}}{{else}}<span class="muted">—</span>{{end}}</td>
+					<td class="mono muted">{{.BannedAt.Format "02.01.2006 15:04"}}</td>
+					<td>
+						<form method="post" action="/admin/security/unban" class="inline">
+							<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+							<input type="hidden" name="ip" value="{{.IP}}">
+							<button class="btn" type="submit">Разблокировать</button>
+						</form>
+					</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Заблокированных адресов нет.</p>
+			{{end}}
+		</div>
+
+		<div class="card">
+			<div class="card-title">Последние попытки входа в админ-панель</div>
+			{{if .LoginAttempts}}
+			<table>
+				<tr><th>Время</th><th>IP</th><th>Email</th><th>Результат</th></tr>
+				{{range .LoginAttempts}}
+				<tr>
+					<td class="mono muted">{{.CreatedAt.Format "02.01.2006 15:04:05"}}</td>
+					<td class="mono">{{.IP}}</td>
+					<td>{{.Email}}</td>
+					<td>{{if .Success}}<span class="badge ok">успех</span>{{else}}<span class="badge crit">отказ</span>{{end}}</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Попыток входа ещё не было.</p>
+			{{end}}
+		</div>
+	</div>
+</body>
+
+</html>

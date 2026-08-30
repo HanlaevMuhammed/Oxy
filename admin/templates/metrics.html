@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="refresh" content="60">
+	<title>Metrics — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Метрики серверов</h1>
+		<p class="muted" style="margin-top:-12px;">Обновляется раз в минуту фоновым монитором; эта страница сама перезагружается каждые 60с.</p>
+
+		{{range .Servers}}
+		<div class="card">
+			<div class="card-title">{{.Name}}{{if not .Enabled}} <span class="muted">(мониторинг отключен)</span>{{end}}</div>
+			{{if not .Enabled}}
+			<p class="muted">Мониторинг для этого сервера отключен в config.yaml (monitored_servers).</p>
+			{{else if .HasLatest}}
+			<div class="stat-grid">
+				<div class="stat"><div class="value">{{if .Latest.Reachable}}<span class="badge ok">online</span>{{else}}<span class="badge crit">down</span>{{end}}</div><div class="label">Статус</div></div>
+				<div class="stat"><div class="value">{{printf "%.0f" .Latest.CPUPercent}}%</div><div class="label">CPU</div></div>
+				<div class="stat"><div class="value">{{printf "%.0f" .Latest.RAMPercent}}%</div><div class="label">RAM</div></div>
+				<div class="stat"><div class="value">{{printf "%.0f" .Latest.DiskPercent}}%</div><div class="label">Диск</div></div>
+			</div>
+			<p class="muted mono">обновлено {{.Latest.CreatedAt.Format "02.01.2006 15:04:05"}}</p>
+			{{else}}
+			<p class="muted">Нет данных — проверьте, что metrics-agent запущен и адрес настроен в config.yaml (monitored_servers).</p>
+			{{end}}
+			{{if .History}}
+			<table>
+				<tr><th>Время</th><th>Статус</th><th>CPU</th><th>RAM</th><th>Диск</th></tr>
+				{{range .History}}
+				<tr>
+					<td class="mono muted">{{.CreatedAt.Format "02.01 15:04"}}</td>
+					<td>{{if .Reachable}}<span class="badge ok">ok</span>{{else}}<span class="badge crit">down</span>{{end}}</td>
+					<td>{{printf "%.0f" .CPUPercent}}%</td>
+					<td>{{printf "%.0f" .RAMPercent}}%</td>
+					<td>{{printf "%.0f" .DiskPercent}}%</td>
+				</tr>
+				{{end}}
+			</table>
+			{{end}}
+		</div>
+		{{end}}
+	</div>
+</body>
+
+</html>
