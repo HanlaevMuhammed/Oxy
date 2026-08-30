@@ -542,9 +542,18 @@ func (h *Handler) apiConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 // vlessConfig handles GET /api/vless?token=X. Same authentication as
-// apiConfig; returns the user's VLESS+Reality link (provisioning one via
-// vless.Manager.RotateConfig on first request) — a separate, harder-to-
-// fingerprint transport alongside WireGuard, not a replacement for it.
+// apiConfig; returns one VLESS link (provisioning every configured
+// location via vless.Manager.RotateConfig on first request, same as
+// subscription) — a separate, harder-to-fingerprint transport alongside
+// WireGuard, not a replacement for it.
+//
+// This JSON envelope only ever had room for one "config" string, and
+// nothing here changes that shape (unknown what frontend code consumes
+// it) — it returns whichever location sorts first in cfg.Exits (see
+// exitLocations in main.go: alphabetical by slug) as a single
+// representative link. For all locations, use subscription (/api/sub)
+// instead, which was built for exactly that.
+//
 // Answers 503 if VLESS/XRay isn't configured on this server at all
 // (h.vless is nil, e.g. xray_enabled: false).
 func (h *Handler) vlessConfig(w http.ResponseWriter, r *http.Request) {
@@ -570,19 +579,41 @@ func (h *Handler) vlessConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	config := ""
-	if user.VlessUUID != "" {
-		config = h.vless.GenerateConfig(user.VlessUUID)
-	} else {
-		config, err = h.vless.RotateConfig(h.db, user.TelegramID)
-		if err != nil {
-			log.Printf("web: provision vless config: %v", err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error"})
-			return
-		}
+	links, err := h.vlessLinks(user.TelegramID)
+	if err != nil {
+		log.Printf("web: provision vless config: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"status": "error"})
+		return
 	}
 
+	config := ""
+	if len(links) > 0 {
+		config = links[0]
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "config": config})
+}
+
+// vlessLinks returns every configured location's vless:// link for
+// telegramID, provisioning all of them via RotateConfig first if they
+// haven't been provisioned yet. Shared by vlessConfig and subscription —
+// the two HTTP handlers that both need "give me this user's current
+// links," just in different response shapes.
+func (h *Handler) vlessLinks(telegramID int64) ([]string, error) {
+	// Always run, not just when the user has zero locations: someone
+	// migrated in from before multi-location existed already has exactly
+	// one (their old vless_uuid, backfilled as "netherlands" — see db's
+	// migrate()), and a zero-only check would never top up the other
+	// configured locations for them. ProvisionMissingLocations only fills
+	// in what's actually absent, so this is a cheap no-op for anyone
+	// already fully provisioned — it doesn't re-touch existing locations.
+	if err := h.vless.ProvisionMissingLocations(h.db, telegramID); err != nil {
+		return nil, fmt.Errorf("provision vless locations: %w", err)
+	}
+	locationUUIDs, err := h.db.GetVlessLocationUUIDs(telegramID)
+	if err != nil {
+		return nil, fmt.Errorf("load vless locations: %w", err)
+	}
+	return h.vless.GenerateExitConfigs(locationUUIDs), nil
 }
 
 // rawConfig handles GET /api/config/raw?token=X. Same
@@ -631,8 +662,9 @@ func (h *Handler) rawConfig(w http.ResponseWriter, r *http.Request) {
 // authentication/provisioning as vlessConfig, but the response body is
 // Happ's expected subscription format: one vless:// link per line, the
 // whole list base64-encoded as plain text — not the {"status":"ok",...}
-// JSON envelope /api/vless uses. Only one link today (ENTRY), but built as
-// a joined list so adding a second server later doesn't need a rewrite.
+// JSON envelope /api/vless uses. One line per configured exit location
+// (see vlessLinks, vless.Manager.GenerateExitConfigs) — Happ shows each as
+// its own selectable server, named by that location's Fragment.
 // Answers 503 if VLESS/XRay isn't configured on this server (h.vless nil).
 func (h *Handler) subscription(w http.ResponseWriter, r *http.Request) {
 	if h.vless == nil {
@@ -656,20 +688,14 @@ func (h *Handler) subscription(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	link := ""
-	if user.VlessUUID != "" {
-		link = h.vless.GenerateConfig(user.VlessUUID)
-	} else {
-		link, err = h.vless.RotateConfig(h.db, user.TelegramID)
-		if err != nil {
-			log.Printf("web: provision vless config for subscription: %v", err)
-			noCache(w)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
+	links, err := h.vlessLinks(user.TelegramID)
+	if err != nil {
+		log.Printf("web: provision vless config for subscription: %v", err)
+		noCache(w)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
 	}
 
-	links := []string{link}
 	encoded := base64.StdEncoding.EncodeToString([]byte(strings.Join(links, "\n") + "\n"))
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")

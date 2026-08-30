@@ -4,19 +4,33 @@
   },
   "api": {
     "tag": "api",
-    "services": ["HandlerService", "LoggerService", "StatsService"]
+    "services": [
+      "HandlerService",
+      "LoggerService",
+      "StatsService"
+    ]
   },
   "stats": {},
   "policy": {
-    "levels": { "0": { "statsUserUplink": true, "statsUserDownlink": true } },
-    "system": { "statsInboundUplink": true, "statsInboundDownlink": true }
+    "levels": {
+      "0": {
+        "statsUserUplink": true,
+        "statsUserDownlink": true
+      }
+    },
+    "system": {
+      "statsInboundUplink": true,
+      "statsInboundDownlink": true
+    }
   },
   "inbounds": [
     {
       "listen": "127.0.0.1",
       "port": 10085,
       "protocol": "dokodemo-door",
-      "settings": { "address": "127.0.0.1" },
+      "settings": {
+        "address": "127.0.0.1"
+      },
       "tag": "api"
     },
     {
@@ -25,8 +39,26 @@
       "protocol": "vless",
       "settings": {
         "clients": [
-          { "id": "79061cd1-6920-42a9-bfc6-57ed45a5552a" },
-          { "id": "00ff51d7-3c6d-41fe-81c5-a13911a0a4cc" }
+          {
+            "id": "79061cd1-6920-42a9-bfc6-57ed45a5552a",
+            "email": "seed-loc-netherlands@oxyproxy.internal"
+          },
+          {
+            "id": "07491812-602f-4dc0-983e-58d7e381cd23",
+            "email": "seed-loc-london@oxyproxy.internal"
+          },
+          {
+            "id": "ffa65473-6f9f-4bbc-b092-68d25a15fa25",
+            "email": "seed-loc-helsinki@oxyproxy.internal"
+          },
+          {
+            "id": "6099222c-4430-4a5c-bbd1-9eaeade93dc1",
+            "email": "seed-loc-paris@oxyproxy.internal"
+          },
+          {
+            "id": "9d84eddb-ee12-469b-84af-fd4f2584956d",
+            "email": "seed-loc-vienna@oxyproxy.internal"
+          }
         ],
         "decryption": "none"
       },
@@ -43,14 +75,17 @@
   "outbounds": [
     {
       "protocol": "vless",
-      "tag": "to-exit",
+      "tag": "to-netherlands",
       "settings": {
         "vnext": [
           {
             "address": "77.221.148.146",
             "port": 8443,
             "users": [
-              { "id": "ef143598-3fe2-4741-bd90-222cd9804acb", "encryption": "none" }
+              {
+                "id": "ef143598-3fe2-4741-bd90-222cd9804acb",
+                "encryption": "none"
+              }
             ]
           }
         ]
@@ -60,12 +95,150 @@
         "security": "none"
       }
     },
-    { "protocol": "blackhole", "tag": "api" }
+    {
+      "protocol": "vless",
+      "tag": "to-london",
+      "settings": {
+        "vnext": [
+          {
+            "address": "46.226.163.140",
+            "port": 8443,
+            "users": [
+              {
+                "id": "4923c679-da2a-4c5f-9f55-40027640c8fb",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "to-helsinki",
+      "settings": {
+        "vnext": [
+          {
+            "address": "45.137.60.196",
+            "port": 8443,
+            "users": [
+              {
+                "id": "4d27405e-ab16-4a53-97db-58457593a5e4",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "to-paris",
+      "settings": {
+        "vnext": [
+          {
+            "address": "91.108.240.32",
+            "port": 8443,
+            "users": [
+              {
+                "id": "1655cbdc-6800-48d9-8c52-f1d05184f415",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "protocol": "vless",
+      "tag": "to-vienna",
+      "settings": {
+        "vnext": [
+          {
+            "address": "62.60.239.244",
+            "port": 8443,
+            "users": [
+              {
+                "id": "574b9584-bce1-41b8-ae96-d98688102a67",
+                "encryption": "none"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "none"
+      }
+    },
+    {
+      "protocol": "blackhole",
+      "tag": "api"
+    }
   ],
   "routing": {
     "rules": [
-      { "type": "field", "inboundTag": ["api"], "outboundTag": "api" },
-      { "type": "field", "inboundTag": ["vless-in"], "outboundTag": "to-exit" }
+      {
+        "type": "field",
+        "inboundTag": [
+          "api"
+        ],
+        "outboundTag": "api"
+      },
+      {
+        "type": "field",
+        "user": [
+          "regexp:loc-netherlands@"
+        ],
+        "outboundTag": "to-netherlands"
+      },
+      {
+        "type": "field",
+        "user": [
+          "regexp:loc-london@"
+        ],
+        "outboundTag": "to-london"
+      },
+      {
+        "type": "field",
+        "user": [
+          "regexp:loc-helsinki@"
+        ],
+        "outboundTag": "to-helsinki"
+      },
+      {
+        "type": "field",
+        "user": [
+          "regexp:loc-paris@"
+        ],
+        "outboundTag": "to-paris"
+      },
+      {
+        "type": "field",
+        "user": [
+          "regexp:loc-vienna@"
+        ],
+        "outboundTag": "to-vienna"
+      },
+      {
+        "type": "field",
+        "inboundTag": [
+          "vless-in"
+        ],
+        "outboundTag": "to-netherlands"
+      }
     ]
   }
 }

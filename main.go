@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -65,6 +67,48 @@ type Config struct {
 	VlessPublicKey string `yaml:"vless_public_key"`
 	VlessShortID   string `yaml:"vless_short_id"`
 	VlessSNI       string `yaml:"vless_sni"`
+
+	// Exits lists the EXIT locations users can pick, keyed by lowercase
+	// slug (e.g. "netherlands", "london") — that key becomes
+	// vless.ExitLocation.Slug, used in the per-user routing email tag (see
+	// vless.clientEmail) and matched by entry-config.json's per-location
+	// "regexp:loc-<slug>@" routing rule. uuid/client_uuid below are NOT
+	// read by the Go backend (same as vless_uuid above) — they're only the
+	// static seed/test clients baked into entry-config.json for manually
+	// verifying each location's route works.
+	Exits map[string]struct {
+		UUID       string `yaml:"uuid"`
+		ClientUUID string `yaml:"client_uuid"`
+	} `yaml:"exits"`
+}
+
+// exitLocations converts cfg.Exits (an unordered YAML map) into a stably-
+// ordered slice — map iteration order is randomized in Go, and a user's
+// subscription links reshuffling between fetches would be a confusing,
+// pointless side effect of that. Ordered alphabetically by slug; display
+// names are the slug capitalized, which covers all five current locations
+// (Netherlands, London, Helsinki, Paris, Vienna) — a location whose name
+// isn't a simple single-word capitalization would need an explicit "name"
+// field added to config.yaml's exits entries instead of this derivation.
+func exitLocations(exits map[string]struct {
+	UUID       string `yaml:"uuid"`
+	ClientUUID string `yaml:"client_uuid"`
+}) []vless.ExitLocation {
+	slugs := make([]string, 0, len(exits))
+	for slug := range exits {
+		slugs = append(slugs, slug)
+	}
+	sort.Strings(slugs)
+
+	out := make([]vless.ExitLocation, 0, len(slugs))
+	for _, slug := range slugs {
+		name := slug
+		if len(name) > 0 {
+			name = strings.ToUpper(name[:1]) + name[1:]
+		}
+		out = append(out, vless.ExitLocation{Slug: slug, Name: name})
+	}
+	return out
 }
 
 func loadConfig(path string) (*Config, error) {
@@ -118,6 +162,7 @@ func main() {
 			SNI:         cfg.VlessSNI,
 			PublicKey:   cfg.VlessPublicKey,
 			ShortID:     cfg.VlessShortID,
+			Exits:       exitLocations(cfg.Exits),
 		})
 		if err != nil {
 			log.Printf("warning: vless/xray not available: %v", err)

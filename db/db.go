@@ -138,6 +138,18 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 	months INTEGER NOT NULL,
 	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- One row per (user, exit location) — a user gets a different VLESS UUID
+-- per location (see vless.Manager), since a single UUID can only carry one
+-- routing outcome on ENTRY's inbound. "location" is the lowercase slug
+-- (e.g. "netherlands", "london") used in both the routing email tag and
+-- vless.Config.Exits, not the display name.
+CREATE TABLE IF NOT EXISTS vless_locations (
+	telegram_id INTEGER NOT NULL,
+	location TEXT NOT NULL,
+	uuid TEXT NOT NULL,
+	PRIMARY KEY (telegram_id, location)
+);
 `
 	if _, err := d.conn.Exec(schema); err != nil {
 		return err
@@ -185,6 +197,21 @@ CREATE TABLE IF NOT EXISTS platega_payments (
 	// numbered, so after the first run this matches zero rows.
 	if err := d.backfillPartnerNumbers(); err != nil {
 		return fmt.Errorf("backfill partner numbers: %w", err)
+	}
+
+	// One-time backfill for the multi-location migration: anyone with a
+	// vless_uuid from before per-location UUIDs existed had exactly one
+	// location (Netherlands, the only one that existed then) — carry that
+	// UUID over as their netherlands row instead of silently orphaning it
+	// and generating a fresh one, which would leave their already-shared
+	// link dead. Safe to run on every startup: INSERT OR IGNORE means this
+	// only ever inserts a given (telegram_id, 'netherlands') row once.
+	if _, err := d.conn.Exec(
+		`INSERT OR IGNORE INTO vless_locations (telegram_id, location, uuid)
+		 SELECT telegram_id, 'netherlands', vless_uuid FROM users
+		 WHERE vless_uuid IS NOT NULL AND vless_uuid != ''`,
+	); err != nil {
+		return fmt.Errorf("backfill vless_locations from vless_uuid: %w", err)
 	}
 
 	return nil
@@ -738,6 +765,78 @@ func (d *DB) VlessProvisionedUsers() ([]VlessUser, error) {
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+// VlessLocationUser is one (user, location, uuid) row from vless_locations
+// — the multi-location equivalent of VlessUser. A user has one of these per
+// exit location they're provisioned on, each with its own UUID, since a
+// single UUID can only carry one routing outcome on ENTRY's inbound (see
+// vless.Manager's package doc for why).
+type VlessLocationUser struct {
+	TelegramID int64
+	Location   string
+	UUID       string
+}
+
+// VlessProvisionedLocations returns every (user, location, uuid) row, for
+// vless.Manager.SyncUsers to re-register with XRay after a restart — same
+// reason as VlessProvisionedUsers, extended to every location a user has
+// rather than just one UUID.
+func (d *DB) VlessProvisionedLocations() ([]VlessLocationUser, error) {
+	rows, err := d.conn.Query(`SELECT telegram_id, location, uuid FROM vless_locations`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []VlessLocationUser
+	for rows.Next() {
+		var u VlessLocationUser
+		if err := rows.Scan(&u.TelegramID, &u.Location, &u.UUID); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// GetVlessLocationUUIDs returns telegramID's UUID for every exit location
+// they're currently provisioned on, keyed by location slug (e.g.
+// "netherlands", "london"). Empty (not an error) if they haven't been
+// provisioned at all yet.
+func (d *DB) GetVlessLocationUUIDs(telegramID int64) (map[string]string, error) {
+	rows, err := d.conn.Query(`SELECT location, uuid FROM vless_locations WHERE telegram_id = ?`, telegramID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]string)
+	for rows.Next() {
+		var location, uuid string
+		if err := rows.Scan(&location, &uuid); err != nil {
+			return nil, err
+		}
+		out[location] = uuid
+	}
+	return out, rows.Err()
+}
+
+// SetVlessLocationUUID records (or overwrites) telegramID's UUID for one
+// location.
+func (d *DB) SetVlessLocationUUID(telegramID int64, location, uuid string) error {
+	_, err := d.conn.Exec(
+		`INSERT OR REPLACE INTO vless_locations (telegram_id, location, uuid) VALUES (?, ?, ?)`,
+		telegramID, location, uuid,
+	)
+	return err
+}
+
+// DeleteVlessLocations removes every location UUID telegramID has — used
+// when fully revoking a user's VLESS access (see vless.Manager.RemoveUser).
+func (d *DB) DeleteVlessLocations(telegramID int64) error {
+	_, err := d.conn.Exec(`DELETE FROM vless_locations WHERE telegram_id = ?`, telegramID)
+	return err
 }
 
 // Referral is a minimal per-referred-user summary — everything

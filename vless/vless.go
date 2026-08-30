@@ -9,10 +9,23 @@
 // go through its own gRPC HandlerService, running locally on the address
 // configured as XrayAPIAddr (see cmd/xray-config.json's "api" inbound —
 // conventionally 127.0.0.1:10085).
+//
+// Multi-location: ENTRY relays to several EXIT servers (see
+// vless/entry-config.json) rather than just one. A single VLESS UUID can
+// only ever carry ONE routing outcome on ENTRY's inbound — XRay picks the
+// outbound based on the UUID's registered email, fixed at registration
+// time, and that can't vary per-connection for a fixed UUID — so a user
+// gets a DIFFERENT UUID per exit location, not one UUID reused across all
+// of them (see clientEmail, db.VlessLocationUser). Each location's routing
+// rule in entry-config.json matches its users by a regexp on the email
+// suffix (e.g. "regexp:loc-london@"), so provisioning a new user never
+// requires touching the static routing config — only the per-location
+// AddUser call.
 package vless
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -32,10 +45,21 @@ import (
 	"oxy/db"
 )
 
+// ExitLocation is one EXIT server users can pick as their VLESS route.
+// Slug is the lowercase identifier used in the routing email tag (see
+// clientEmail) and as the key into db.GetVlessLocationUUIDs's map — it
+// must match the "loc-<slug>@" pattern ENTRY's routing rule for this
+// location matches on exactly. Name is only for display, as the vless://
+// link's fragment (e.g. "London").
+type ExitLocation struct {
+	Slug string
+	Name string
+}
+
 // Config holds the server-side VLESS+Reality settings needed to provision
 // clients and render their links. Everything here is server-wide (set once
-// from config.yaml) — only the per-user UUID varies, and that lives in the
-// database (db.User.VlessUUID), not here.
+// from config.yaml) — only the per-user, per-location UUIDs vary, and
+// those live in the database (see db.VlessLocationUser), not here.
 type Config struct {
 	XrayAPIAddr string // XRay's local gRPC API address, e.g. "127.0.0.1:10085"
 	InboundTag  string // tag of the VLESS inbound in XRay's config.json
@@ -45,6 +69,12 @@ type Config struct {
 	// port — it's nginx on 8443 only now (see vless/README.md).
 	Port   int    // public-facing port, e.g. 443 — not necessarily the port XRay's inbound itself listens on
 	WSPath string // WebSocket upgrade path, e.g. "/ws" — must match streamSettings.wsSettings.path in XRay's own config.json exactly
+
+	// Exits lists the exit locations users can be provisioned on. Order
+	// here is the order links come back in (GenerateExitConfigs,
+	// RotateConfig) — keep it stable rather than deriving it from map
+	// iteration, so a user's subscription doesn't reshuffle between fetches.
+	Exits []ExitLocation
 
 	// Reality fields — unused while running plain VLESS+WS (see vless/README.md
 	// for why WS replaced Reality). Kept, not deleted, in case Reality comes
@@ -110,29 +140,21 @@ func newActionLogger(path string) *log.Logger {
 	return log.New(f, "", log.LstdFlags)
 }
 
-// clientEmail is the identifier XRay's user-management API tracks clients
-// by — despite the field being called "email", it's just a required unique
-// string, not a real address.
-func clientEmail(telegramID int64) string {
-	return fmt.Sprintf("user-%d@oxyproxy.internal", telegramID)
+// clientEmail is the identifier XRay's user-management API tracks a client
+// by, AND what ENTRY's routing rules match on to pick the right EXIT
+// outbound (see entry-config.json's "regexp:loc-<slug>@" rules) — despite
+// the field being called "email", it's not a real address. Unique per
+// (telegramID, location): the same user has a DIFFERENT UUID+email per
+// location (see package doc), so revoking one location never touches
+// another, and provisioning a new user never requires touching the static
+// routing rules — the regexp already matches any future user's email.
+func clientEmail(telegramID int64, location string) string {
+	return fmt.Sprintf("user-%d-loc-%s@oxyproxy.internal", telegramID, location)
 }
 
-// GenerateConfig renders the vless:// link Happ (or any VLESS client)
-// imports directly, in the form:
-// vless://UUID@PUBLIC_HOST:PORT?type=ws&path=%2Fws&security=none&encryption=none#Oxy%20Proxy
-//
-// Plain VLESS over WebSocket, no TLS/Reality layer — see vless/README.md
-// for why this replaced Reality (Happ connects reliably over WS; Reality
-// connections were being silently dropped by a stale iptables DNAT rule
-// unrelated to VLESS itself, plus real risk of Reality/uTLS fingerprint
-// detection on top of that). No flow parameter: Vision flow doesn't apply
-// without TLS/Reality underneath, and AddUser no longer registers one.
-//
-// Built via net/url (not plain string concatenation) for the userinfo
-// component; the query string uses url.Values.Encode() (alphabetized,
-// which also percent-encodes the path's "/" to "%2F" automatically) since
-// nothing here depends on parameter order — VLESS clients parse by key.
-func (m *Manager) GenerateConfig(clientUUID string) string {
+// linkFor renders one vless:// link for clientUUID, labeled with fragment
+// as the display name shown in the client app.
+func (m *Manager) linkFor(clientUUID, fragment string) string {
 	query := url.Values{}
 	query.Set("type", "ws")
 	query.Set("path", m.cfg.WSPath)
@@ -144,14 +166,34 @@ func (m *Manager) GenerateConfig(clientUUID string) string {
 		User:     url.User(clientUUID),
 		Host:     fmt.Sprintf("%s:%d", m.cfg.PublicHost, m.cfg.Port),
 		RawQuery: query.Encode(),
-		Fragment: "NETHER-1",
+		Fragment: fragment,
 	}
 	return u.String()
 }
 
-// AddUser adds a client with the given UUID to the Reality inbound via
-// XRay's gRPC API, tracked under clientEmail(telegramID).
-func (m *Manager) AddUser(ctx context.Context, clientUUID string, telegramID int64) error {
+// GenerateExitConfigs renders one vless:// link per configured exit
+// location (m.cfg.Exits, in its configured order), using locationUUIDs to
+// look up each location's UUID (keyed by ExitLocation.Slug — see
+// db.GetVlessLocationUUIDs). A location missing from locationUUIDs is
+// skipped, not an error for the whole call — that just means it hasn't
+// been provisioned yet.
+func (m *Manager) GenerateExitConfigs(locationUUIDs map[string]string) []string {
+	links := make([]string, 0, len(m.cfg.Exits))
+	for _, exit := range m.cfg.Exits {
+		clientUUID, ok := locationUUIDs[exit.Slug]
+		if !ok {
+			continue
+		}
+		links = append(links, m.linkFor(clientUUID, exit.Name))
+	}
+	return links
+}
+
+// AddUser adds a client with the given UUID to the inbound via XRay's gRPC
+// API, tracked under clientEmail(telegramID, location) — see that
+// function's doc comment for why location is part of the identity, not
+// just the UUID.
+func (m *Manager) AddUser(ctx context.Context, clientUUID string, telegramID int64, location string) error {
 	account := &xrayvless.Account{
 		Id:         clientUUID,
 		Flow:       m.cfg.Flow,
@@ -159,7 +201,7 @@ func (m *Manager) AddUser(ctx context.Context, clientUUID string, telegramID int
 	}
 
 	user := &protocol.User{
-		Email:   clientEmail(telegramID),
+		Email:   clientEmail(telegramID, location),
 		Account: serial.ToTypedMessage(account),
 	}
 
@@ -176,13 +218,14 @@ func (m *Manager) AddUser(ctx context.Context, clientUUID string, telegramID int
 	return nil
 }
 
-// RemoveUser removes the client tracked under clientEmail(telegramID) from
-// the Reality inbound via XRay's gRPC API.
-func (m *Manager) RemoveUser(ctx context.Context, telegramID int64) error {
+// RemoveUser removes the client tracked under clientEmail(telegramID,
+// location) from the inbound via XRay's gRPC API — one location only; see
+// RemoveAllLocations to revoke every location a user has at once.
+func (m *Manager) RemoveUser(ctx context.Context, telegramID int64, location string) error {
 	req := &command.AlterInboundRequest{
 		Tag: m.cfg.InboundTag,
 		Operation: serial.ToTypedMessage(&command.RemoveUserOperation{
-			Email: clientEmail(telegramID),
+			Email: clientEmail(telegramID, location),
 		}),
 	}
 
@@ -192,70 +235,150 @@ func (m *Manager) RemoveUser(ctx context.Context, telegramID int64) error {
 	return nil
 }
 
-// RotateConfig issues a fresh VLESS UUID for telegramID, swapping it in on
-// XRay's Reality inbound and persisting it — mirroring
-// wg.Manager.RotateConfig's shape: remove the old client (if any), add the
-// new one, save, rolling back to the old UUID on any failure along the way
-// so an in-progress rotation can never leave the user with no working
-// client at all.
-func (m *Manager) RotateConfig(database *db.DB, telegramID int64) (string, error) {
+// RemoveAllLocations revokes telegramID's access to every configured exit
+// location — the multi-location equivalent of removing a user outright
+// (e.g. subscription cancelled). Keeps going past a per-location failure
+// rather than stopping at the first one, so one XRay hiccup can't leave
+// some locations still open; every error encountered is joined into the
+// single returned error.
+func (m *Manager) RemoveAllLocations(ctx context.Context, telegramID int64) error {
+	var errs []error
+	for _, exit := range m.cfg.Exits {
+		if err := m.RemoveUser(ctx, telegramID, exit.Slug); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", exit.Slug, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	return nil
+}
+
+// RotateConfig issues a fresh VLESS UUID for telegramID on EVERY configured
+// exit location, swapping each in on XRay's inbound and persisting it —
+// mirroring wg.Manager.RotateConfig's shape per location: remove the old
+// client (if any), add the new one, save, rolling back to the old UUID on
+// any failure along the way so an in-progress rotation can never leave a
+// location with no working client at all.
+//
+// Unlike the single-location version this replaces, there's no single link
+// to return: callers build links afterward via GenerateExitConfigs, using
+// db.GetVlessLocationUUIDs to read back what this just persisted. A
+// failure partway through leaves whichever locations already succeeded
+// provisioned and working — it does not roll back locations rotated
+// earlier in the same call, since each one is independently usable the
+// moment it's saved.
+func (m *Manager) RotateConfig(database *db.DB, telegramID int64) error {
 	user, err := database.GetByTelegramID(telegramID)
 	if err != nil {
-		return "", fmt.Errorf("load user: %w", err)
+		return fmt.Errorf("load user: %w", err)
 	}
 	if user == nil {
-		return "", fmt.Errorf("user %d not found", telegramID)
+		return fmt.Errorf("user %d not found", telegramID)
 	}
 
-	oldUUID := user.VlessUUID
+	existing, err := database.GetVlessLocationUUIDs(telegramID)
+	if err != nil {
+		return fmt.Errorf("load existing locations: %w", err)
+	}
 
+	for _, exit := range m.cfg.Exits {
+		if err := m.rotateLocation(database, telegramID, exit.Slug, existing[exit.Slug]); err != nil {
+			return fmt.Errorf("rotate %s: %w", exit.Slug, err)
+		}
+	}
+
+	m.logger.Printf("rotate config OK: telegram_id=%d locations=%d", telegramID, len(m.cfg.Exits))
+	return nil
+}
+
+// ProvisionMissingLocations ensures telegramID has a UUID for every
+// configured exit location, generating and persisting a fresh one for any
+// location they don't already have — without touching locations they're
+// already provisioned on.
+//
+// This is deliberately NOT "call RotateConfig if anything's missing":
+// RotateConfig unconditionally reissues every configured location's UUID,
+// so using it to top up a user who's only missing one location (e.g.
+// someone migrated in from before multi-location existed, who already has
+// a working "netherlands" row — see db's vless_locations backfill) would
+// silently invalidate their already-working locations just because one
+// other location happened to be new. This only ever adds what's absent.
+func (m *Manager) ProvisionMissingLocations(database *db.DB, telegramID int64) error {
+	user, err := database.GetByTelegramID(telegramID)
+	if err != nil {
+		return fmt.Errorf("load user: %w", err)
+	}
+	if user == nil {
+		return fmt.Errorf("user %d not found", telegramID)
+	}
+
+	existing, err := database.GetVlessLocationUUIDs(telegramID)
+	if err != nil {
+		return fmt.Errorf("load existing locations: %w", err)
+	}
+
+	for _, exit := range m.cfg.Exits {
+		if _, ok := existing[exit.Slug]; ok {
+			continue // already provisioned — leave it alone
+		}
+		if err := m.rotateLocation(database, telegramID, exit.Slug, ""); err != nil {
+			return fmt.Errorf("provision %s: %w", exit.Slug, err)
+		}
+	}
+	return nil
+}
+
+// rotateLocation is RotateConfig's per-location step: remove the old
+// client for this one location (if any), add a fresh one, and persist it,
+// rolling back to oldUUID on any failure so this location is never left
+// with nothing working.
+func (m *Manager) rotateLocation(database *db.DB, telegramID int64, location, oldUUID string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	if oldUUID != "" {
-		if err := m.RemoveUser(ctx, telegramID); err != nil {
-			return "", fmt.Errorf("remove old user: %w", err)
+		if err := m.RemoveUser(ctx, telegramID, location); err != nil {
+			return fmt.Errorf("remove old user: %w", err)
 		}
 	}
 
 	newUUID := uuid.NewString()
 
-	if err := m.AddUser(ctx, newUUID, telegramID); err != nil {
-		m.rollbackToOldUUID(ctx, telegramID, oldUUID)
-		return "", fmt.Errorf("add user: %w", err)
+	if err := m.AddUser(ctx, newUUID, telegramID, location); err != nil {
+		m.rollbackToOldUUID(ctx, telegramID, location, oldUUID)
+		return fmt.Errorf("add user: %w", err)
 	}
 
-	config := m.GenerateConfig(newUUID)
-
-	if err := database.SetVlessUUID(telegramID, newUUID); err != nil {
-		if rmErr := m.RemoveUser(ctx, telegramID); rmErr != nil {
-			m.logger.Printf("rotate config: cleanup of new user FAILED for telegram_id=%d: %v", telegramID, rmErr)
+	if err := database.SetVlessLocationUUID(telegramID, location, newUUID); err != nil {
+		if rmErr := m.RemoveUser(ctx, telegramID, location); rmErr != nil {
+			m.logger.Printf("rotate config: cleanup of new user FAILED for telegram_id=%d location=%s: %v", telegramID, location, rmErr)
 		}
-		m.rollbackToOldUUID(ctx, telegramID, oldUUID)
-		m.logger.Printf("rotate config: db save FAILED for telegram_id=%d: %v", telegramID, err)
-		return "", fmt.Errorf("save uuid: %w", err)
+		m.rollbackToOldUUID(ctx, telegramID, location, oldUUID)
+		m.logger.Printf("rotate config: db save FAILED for telegram_id=%d location=%s: %v", telegramID, location, err)
+		return fmt.Errorf("save uuid: %w", err)
 	}
 
-	m.logger.Printf("rotate config OK: telegram_id=%d uuid=%s", telegramID, newUUID)
-	return config, nil
+	return nil
 }
 
-// rollbackToOldUUID restores the previous client after a failed rotation,
-// so the config already stored in the database (untouched, since
-// SetVlessUUID hasn't been called yet at any rollback point) keeps working.
-func (m *Manager) rollbackToOldUUID(ctx context.Context, telegramID int64, oldUUID string) {
+// rollbackToOldUUID restores the previous client for one location after a
+// failed rotation, so the UUID already stored in the database (untouched,
+// since SetVlessLocationUUID hasn't been called yet at any rollback point)
+// keeps working.
+func (m *Manager) rollbackToOldUUID(ctx context.Context, telegramID int64, location, oldUUID string) {
 	if oldUUID == "" {
 		return // first-time provisioning: there was no previous client to restore
 	}
-	if err := m.AddUser(ctx, oldUUID, telegramID); err != nil {
-		m.logger.Printf("rotate config: ROLLBACK FAILED for telegram_id=%d, old uuid could not be restored: %v",
-			telegramID, err)
+	if err := m.AddUser(ctx, oldUUID, telegramID, location); err != nil {
+		m.logger.Printf("rotate config: ROLLBACK FAILED for telegram_id=%d location=%s, old uuid could not be restored: %v",
+			telegramID, location, err)
 		return
 	}
-	m.logger.Printf("rotate config: rolled back to old uuid for telegram_id=%d after failed rotation", telegramID)
+	m.logger.Printf("rotate config: rolled back to old uuid for telegram_id=%d location=%s after failed rotation", telegramID, location)
 }
 
-// SyncUsers re-registers every user with a stored VlessUUID against
+// SyncUsers re-registers every user's per-location VLESS client against
 // XRay's gRPC API. This is necessary because XRay keeps its VLESS client
 // list only in memory — AddUser/RotateConfig never touch its on-disk
 // config.json, so any XRay restart (crash, manual, automatic) reloads
@@ -280,15 +403,15 @@ func (m *Manager) rollbackToOldUUID(ctx context.Context, telegramID int64, oldUU
 // usefully act on anyway. The returned error only reflects being unable
 // to even list provisioned users from the database.
 func (m *Manager) SyncUsers(database *db.DB) error {
-	users, err := database.VlessProvisionedUsers()
+	locations, err := database.VlessProvisionedLocations()
 	if err != nil {
-		return fmt.Errorf("load provisioned users: %w", err)
+		return fmt.Errorf("load provisioned locations: %w", err)
 	}
 
 	var added, alreadyRegistered, failed int
-	for _, u := range users {
+	for _, loc := range locations {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		err := m.AddUser(ctx, u.VlessUUID, u.TelegramID)
+		err := m.AddUser(ctx, loc.UUID, loc.TelegramID, loc.Location)
 		cancel()
 
 		switch {
@@ -298,11 +421,11 @@ func (m *Manager) SyncUsers(database *db.DB) error {
 			alreadyRegistered++
 		default:
 			failed++
-			m.logger.Printf("sync users: add telegram_id=%d uuid=%s: %v", u.TelegramID, u.VlessUUID, err)
+			m.logger.Printf("sync users: add telegram_id=%d location=%s uuid=%s: %v", loc.TelegramID, loc.Location, loc.UUID, err)
 		}
 	}
 
 	m.logger.Printf("sync users: %d re-registered, %d already registered, %d failed (of %d total)",
-		added, alreadyRegistered, failed, len(users))
+		added, alreadyRegistered, failed, len(locations))
 	return nil
 }
