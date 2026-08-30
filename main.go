@@ -79,6 +79,12 @@ type Config struct {
 	Exits map[string]struct {
 		UUID       string `yaml:"uuid"`
 		ClientUUID string `yaml:"client_uuid"`
+		// Flag/Status are purely cosmetic — see vless.ExitLocation.Fragment.
+		// Status is the mechanism for marking a location not-yet-usable
+		// (e.g. "Soon") without a code change: set/unset it here and
+		// restart, no redeploy of Go code needed.
+		Flag   string `yaml:"flag"`
+		Status string `yaml:"status"`
 	} `yaml:"exits"`
 }
 
@@ -93,6 +99,8 @@ type Config struct {
 func exitLocations(exits map[string]struct {
 	UUID       string `yaml:"uuid"`
 	ClientUUID string `yaml:"client_uuid"`
+	Flag       string `yaml:"flag"`
+	Status     string `yaml:"status"`
 }) []vless.ExitLocation {
 	slugs := make([]string, 0, len(exits))
 	for slug := range exits {
@@ -106,7 +114,12 @@ func exitLocations(exits map[string]struct {
 		if len(name) > 0 {
 			name = strings.ToUpper(name[:1]) + name[1:]
 		}
-		out = append(out, vless.ExitLocation{Slug: slug, Name: name})
+		out = append(out, vless.ExitLocation{
+			Slug:   slug,
+			Name:   name,
+			Flag:   exits[slug].Flag,
+			Status: exits[slug].Status,
+		})
 	}
 	return out
 }
@@ -180,10 +193,15 @@ func main() {
 	// restart at any point while oxy keeps running, not just the other
 	// way around, so a startup-only sync wouldn't cover that case.
 	var stopVlessSync context.CancelFunc
+	var stopDeviceLimitCheck context.CancelFunc
 	if vlessManager != nil {
 		syncCtx, cancel := context.WithCancel(context.Background())
 		stopVlessSync = cancel
 		go runVlessSync(syncCtx, vlessManager, database)
+
+		limitCtx, limitCancel := context.WithCancel(context.Background())
+		stopDeviceLimitCheck = limitCancel
+		go runDeviceLimitCheck(limitCtx, vlessManager, database)
 	}
 
 	// Partner leaderboard contest resets monthly (see
@@ -253,6 +271,10 @@ func main() {
 		stopVlessSync()
 	}
 
+	if stopDeviceLimitCheck != nil {
+		stopDeviceLimitCheck()
+	}
+
 	if vlessManager != nil {
 		if err := vlessManager.Close(); err != nil {
 			log.Printf("close vless manager: %v", err)
@@ -293,6 +315,51 @@ func runVlessSync(ctx context.Context, vlessManager *vless.Manager, database *db
 			return
 		case <-ticker.C:
 			sync()
+		}
+	}
+}
+
+// deviceLimit is the number of concurrent devices (approximated by
+// distinct source IPs across all exit locations combined — see
+// vless.Manager.ActiveDeviceIPs) a subscription is meant to allow.
+//
+// Not enforced automatically — see runDeviceLimitCheck. IP-based counting
+// is only an approximation of "devices" (shared NAT undercounts, a device
+// switching networks briefly overcounts), so this starts as detection
+// only: log what's actually happening in practice before deciding whether
+// to notify affected users or actively restrict access.
+const deviceLimit = 3
+
+// runDeviceLimitCheck periodically logs (does not act on) any user whose
+// cross-location active-device count exceeds deviceLimit, once immediately
+// and then every checkInterval, until ctx is cancelled — same immediate-
+// plus-ticker shape as runVlessSync, for the same reason: this should
+// start observing right away, not wait a full interval after startup.
+func runDeviceLimitCheck(ctx context.Context, vlessManager *vless.Manager, database *db.DB) {
+	const checkInterval = 15 * time.Minute
+
+	check := func() {
+		overLimit, err := vlessManager.CheckDeviceLimits(database, deviceLimit)
+		if err != nil {
+			log.Printf("warning: device limit check failed: %v", err)
+			return
+		}
+		for _, u := range overLimit {
+			log.Printf("device limit: telegram_id=%d has %d active devices (limit %d)", u.TelegramID, u.Count, deviceLimit)
+		}
+	}
+
+	check()
+
+	ticker := time.NewTicker(checkInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			check()
 		}
 	}
 }

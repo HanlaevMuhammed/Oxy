@@ -35,9 +35,12 @@ import (
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/xtls/xray-core/app/proxyman/command"
+	statscmd "github.com/xtls/xray-core/app/stats/command"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	xrayvless "github.com/xtls/xray-core/proxy/vless"
@@ -49,11 +52,31 @@ import (
 // Slug is the lowercase identifier used in the routing email tag (see
 // clientEmail) and as the key into db.GetVlessLocationUUIDs's map — it
 // must match the "loc-<slug>@" pattern ENTRY's routing rule for this
-// location matches on exactly. Name is only for display, as the vless://
-// link's fragment (e.g. "London").
+// location matches on exactly. Name/Flag/Status are only for display, in
+// the vless:// link's fragment (see Fragment).
 type ExitLocation struct {
 	Slug string
-	Name string
+	Name string // e.g. "London"
+	Flag string // flag emoji, e.g. "🇬🇧" — empty is fine, just omitted
+	// Status is an optional parenthesized suffix, e.g. "Soon" for a
+	// location that's configured but not actually usable yet. Empty means
+	// no suffix. This is a config-only toggle (see config.yaml's exits.*
+	// .status) specifically so flipping a location's availability doesn't
+	// need a redeploy — just remove the line once it's fixed.
+	Status string
+}
+
+// Fragment renders this location's full vless:// link label: flag + name,
+// plus a "(Status)" suffix when set, e.g. "🇬🇧 London (Soon)".
+func (e ExitLocation) Fragment() string {
+	label := e.Name
+	if e.Flag != "" {
+		label = e.Flag + " " + label
+	}
+	if e.Status != "" {
+		label = fmt.Sprintf("%s (%s)", label, e.Status)
+	}
+	return label
 }
 
 // Config holds the server-side VLESS+Reality settings needed to provision
@@ -91,10 +114,11 @@ type Config struct {
 // Manager provisions and revokes VLESS+Reality clients via XRay's gRPC
 // HandlerService and renders their vless:// links.
 type Manager struct {
-	cfg    Config
-	conn   *grpc.ClientConn
-	client command.HandlerServiceClient
-	logger *log.Logger
+	cfg         Config
+	conn        *grpc.ClientConn
+	client      command.HandlerServiceClient
+	statsClient statscmd.StatsServiceClient
+	logger      *log.Logger
 }
 
 // NewManager builds a Manager from the given config, filling in the usual
@@ -119,10 +143,11 @@ func NewManager(cfg Config) (*Manager, error) {
 	}
 
 	return &Manager{
-		cfg:    cfg,
-		conn:   conn,
-		client: command.NewHandlerServiceClient(conn),
-		logger: newActionLogger("vless.log"),
+		cfg:         cfg,
+		conn:        conn,
+		client:      command.NewHandlerServiceClient(conn),
+		statsClient: statscmd.NewStatsServiceClient(conn),
+		logger:      newActionLogger("vless.log"),
 	}, nil
 }
 
@@ -184,7 +209,7 @@ func (m *Manager) GenerateExitConfigs(locationUUIDs map[string]string) []string 
 		if !ok {
 			continue
 		}
-		links = append(links, m.linkFor(clientUUID, exit.Name))
+		links = append(links, m.linkFor(clientUUID, exit.Fragment()))
 	}
 	return links
 }
@@ -428,4 +453,92 @@ func (m *Manager) SyncUsers(database *db.DB) error {
 	m.logger.Printf("sync users: %d re-registered, %d already registered, %d failed (of %d total)",
 		added, alreadyRegistered, failed, len(locations))
 	return nil
+}
+
+// ActiveDeviceIPs returns the set of distinct source IPs currently
+// connected under telegramID, across EVERY configured exit location. XRay
+// tracks online IPs per email (see clientEmail), and this user has a
+// different email per location, so "how many devices in total" means
+// querying every location's online-IP list and taking the union: the same
+// physical device showing up under two locations (e.g. switching servers)
+// counts once, not twice.
+//
+// This is an approximation of "devices", not an exact count: it's really
+// counting distinct source IPs, so multiple real devices behind one NAT
+// (e.g. a shared home network) look like one, and one device that changes
+// IP (switching between WiFi and cellular) can briefly look like two.
+//
+// Requires "statsUserOnline": true in ENTRY's policy config (see
+// entry-config.json) — without it, XRay never populates this data, and
+// every location's lookup returns NotFound, which this treats as "no
+// active devices" rather than an error. That's indistinguishable here
+// from the policy flag genuinely not being set, so a suspiciously-always-
+// empty result is worth checking against the deployed config, not just
+// trusted at face value.
+func (m *Manager) ActiveDeviceIPs(ctx context.Context, telegramID int64) (map[string]bool, error) {
+	ips := make(map[string]bool)
+	for _, exit := range m.cfg.Exits {
+		name := "user>>>" + clientEmail(telegramID, exit.Slug) + ">>>online"
+		resp, err := m.statsClient.GetStatsOnlineIpList(ctx, &statscmd.GetStatsRequest{Name: name})
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				continue // no tracked connections for this (user, location) yet
+			}
+			return nil, fmt.Errorf("get online ips for %s: %w", exit.Slug, err)
+		}
+		for ip := range resp.Ips {
+			ips[ip] = true
+		}
+	}
+	return ips, nil
+}
+
+// ActiveDeviceCount is ActiveDeviceIPs reduced to the number callers
+// actually compare against a device limit.
+func (m *Manager) ActiveDeviceCount(ctx context.Context, telegramID int64) (int, error) {
+	ips, err := m.ActiveDeviceIPs(ctx, telegramID)
+	if err != nil {
+		return 0, err
+	}
+	return len(ips), nil
+}
+
+// OverLimitUser is one user whose cross-location active-device count
+// exceeded the limit CheckDeviceLimits was called with.
+type OverLimitUser struct {
+	TelegramID int64
+	Count      int
+}
+
+// CheckDeviceLimits scans every currently-provisioned user (see
+// db.VlessProvisionedLocations) and reports anyone whose ActiveDeviceCount
+// exceeds limit. Detection only — this never modifies any user's access;
+// callers decide what, if anything, to do with the result (see
+// runDeviceLimitCheck in main.go for why enforcement isn't automatic yet).
+func (m *Manager) CheckDeviceLimits(database *db.DB, limit int) ([]OverLimitUser, error) {
+	locations, err := database.VlessProvisionedLocations()
+	if err != nil {
+		return nil, fmt.Errorf("load provisioned locations: %w", err)
+	}
+
+	seen := make(map[int64]bool)
+	var overLimit []OverLimitUser
+	for _, loc := range locations {
+		if seen[loc.TelegramID] {
+			continue
+		}
+		seen[loc.TelegramID] = true
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		count, err := m.ActiveDeviceCount(ctx, loc.TelegramID)
+		cancel()
+		if err != nil {
+			m.logger.Printf("check device limits: count for telegram_id=%d: %v", loc.TelegramID, err)
+			continue
+		}
+		if count > limit {
+			overLimit = append(overLimit, OverLimitUser{TelegramID: loc.TelegramID, Count: count})
+		}
+	}
+	return overLimit, nil
 }
