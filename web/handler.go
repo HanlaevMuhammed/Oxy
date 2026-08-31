@@ -294,6 +294,24 @@ func (h *Handler) resolveToken(token string) (*db.User, error) {
 	return user, nil
 }
 
+// resolveSubscriptionToken looks up the user for token without requiring
+// TokenValid()'s 24h freshness window (unlike resolveToken) — used by the
+// VPN-client-facing subscription endpoints (subscription, clashSub), which
+// are meant to be pasted into a client once and keep working for the life
+// of the subscription: the client re-polls that exact URL on its own
+// schedule and has no way to learn a freshly rotated token, so gating it on
+// "was this token minted in the last 24h" would eventually 401 every
+// installed client regardless of whether the subscription itself is still
+// active. Callers must still check IsActive() themselves — this only
+// removes the freshness gate, not the "does this account have anything
+// active" one.
+func (h *Handler) resolveSubscriptionToken(token string) (*db.User, error) {
+	if token == "" {
+		return nil, nil
+	}
+	return h.db.GetByToken(token)
+}
+
 func (h *Handler) renderLinkExpired(w http.ResponseWriter) {
 	renderHTML(w, h.templates, "link_expired.html", linkExpiredView{BotUsername: h.cfg.BotUsername})
 }
@@ -658,8 +676,12 @@ func (h *Handler) rawConfig(w http.ResponseWriter, r *http.Request) {
 // subscription handles GET /api/sub?token=X — the Happ VPN client's
 // subscription URL (paste this one URL into Happ's "add subscription" flow
 // instead of copy-pasting a raw link; Happ then re-fetches it periodically,
-// so a UUID rotation is picked up automatically). Same
-// authentication/provisioning as vlessConfig, but the response body is
+// so a UUID rotation is picked up automatically). Authenticated via
+// resolveSubscriptionToken, not resolveToken — this URL is meant to keep
+// working indefinitely once pasted into Happ, not just within the 24h
+// freshness window a cabinet-link token gets (see bot.Bot.handleStart,
+// which for this reason no longer rotates an active user's token on every
+// /start). Same provisioning as vlessConfig, but the response body is
 // Happ's expected subscription format: one vless:// link per line, the
 // whole list base64-encoded as plain text — not the {"status":"ok",...}
 // JSON envelope /api/vless uses. One line per configured exit location
@@ -675,7 +697,7 @@ func (h *Handler) subscription(w http.ResponseWriter, r *http.Request) {
 
 	token := r.URL.Query().Get("token")
 
-	user, err := h.resolveToken(token)
+	user, err := h.resolveSubscriptionToken(token)
 	if err != nil {
 		log.Printf("web: get user by token: %v", err)
 		noCache(w)
@@ -798,15 +820,17 @@ func buildClashYAML(f wgQuickFields) string {
 	)
 }
 
-// clashSub handles GET /api/clash?token=X. Same authentication/
-// provisioning as apiConfig/rawConfig/subscription, but renders the
-// WireGuard config as a Clash/Mihomo proxy config instead of wg-quick text
-// (for the Happ VPN client's Clash-format subscription support),
+// clashSub handles GET /api/clash?token=X — the Happ VPN client's
+// Clash-format subscription URL, same lasting-URL contract as subscription
+// (see its doc comment: authenticated via resolveSubscriptionToken, not
+// resolveToken, since this too is meant to be pasted once and re-polled
+// indefinitely). Same provisioning as apiConfig/rawConfig, but renders the
+// WireGuard config as a Clash/Mihomo proxy config instead of wg-quick text,
 // base64-encoded as plain text.
 func (h *Handler) clashSub(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("token")
 
-	user, err := h.resolveToken(token)
+	user, err := h.resolveSubscriptionToken(token)
 	if err != nil {
 		log.Printf("web: get user by token: %v", err)
 		noCache(w)

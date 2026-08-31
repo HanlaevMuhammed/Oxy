@@ -234,16 +234,30 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 
 		b.sendTrialOffer(chatID)
 	} else {
-		// Каждый /start выпускает новую ссылку в кабинет и сразу гасит
-		// предыдущую — старая переставала бы открываться.
-		token, err = b.db.RegenerateToken(telegramID)
-		if err != nil {
-			log.Printf("bot: regenerate token for %d: %v", telegramID, err)
-			b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
-			return
+		if user.IsActive() {
+			// Active subscribers keep their existing token — regenerating
+			// it here would immediately break the /api/sub (or
+			// /api/clash) URL already pasted into their VPN client, which
+			// re-polls that exact URL on a schedule and has no way to
+			// learn a new one on its own (see subscription/clashSub in
+			// web/handler.go). Use "🔄 Сбросить ссылку" (see
+			// handleCallback's reset_token_do case) if a fresh token is
+			// actually needed.
+			token = user.Token
+			log.Printf("bot: handleStart: telegram_id=%d active subscription — keeping existing token", telegramID)
+		} else {
+			// No active subscription (a lapsed one, or an existing account
+			// that never had one) — nothing currently depends on the old
+			// token staying valid, so refresh it on every /start same as
+			// before.
+			token, err = b.db.RegenerateToken(telegramID)
+			if err != nil {
+				log.Printf("bot: regenerate token for %d: %v", telegramID, err)
+				b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
+				return
+			}
+			log.Printf("bot: handleStart: telegram_id=%d no active subscription — token regenerated", telegramID)
 		}
-		log.Printf("bot: handleStart: telegram_id=%d token regenerated, trial_used=%v is_active=%v",
-			telegramID, user.TrialUsed, user.IsActive())
 
 		if !user.TrialUsed && !user.IsActive() {
 			// Shown on every /start while still eligible, not just the one
@@ -297,6 +311,22 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 		}
 	}
 
+	log.Printf("bot: handleStart: telegram_id=%d sending cabinet link message", telegramID)
+	b.sendCabinetLinkMessage(chatID, token)
+
+	// Диплинк из веб-кабинета (https://t.me/bot?start=pay) — оплата теперь
+	// только в личном кабинете, поэтому здесь просто указываем на это же
+	// сообщение с редиректом, а не открываем выбор способа оплаты.
+	if payArg == "pay" {
+		b.handleSubscribe(telegramID, chatID)
+	}
+}
+
+// sendCabinetLinkMessage sends the "here's your personal cabinet link"
+// message with the standard action keyboard — shared by handleStart (every
+// /start) and the explicit reset flow below (handleCallback's
+// reset_token_do case), so the two can't drift apart.
+func (b *Bot) sendCabinetLinkMessage(chatID int64, token string) {
 	link := fmt.Sprintf("%s/lk/%s", b.cfg.Domain, token)
 	text := fmt.Sprintf(
 		"Для входа в личный кабинет Oxy Proxy перейдите по ссылке ниже. \n(Ссылка действует ограниченное время, "+
@@ -316,20 +346,15 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🎁 Партнёрская программа", "referral"),
 		),
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("🔄 Сбросить ссылку", "reset_token_confirm"),
+		),
 	)
 
 	reply := tgbotapi.NewMessage(chatID, text)
 	reply.ReplyMarkup = keyboard
-	log.Printf("bot: handleStart: telegram_id=%d sending cabinet link message", telegramID)
 	if _, err := b.api.Send(reply); err != nil {
-		log.Printf("bot: send start message: %v", err)
-	}
-
-	// Диплинк из веб-кабинета (https://t.me/bot?start=pay) — оплата теперь
-	// только в личном кабинете, поэтому здесь просто указываем на это же
-	// сообщение с редиректом, а не открываем выбор способа оплаты.
-	if payArg == "pay" {
-		b.handleSubscribe(telegramID, chatID)
+		log.Printf("bot: send cabinet link message: %v", err)
 	}
 }
 
@@ -838,6 +863,29 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 	// 	b.sendCryptoTariffsForAsset(cb.Message.Chat.ID, payment.AssetBTC)
 	case "autorenew_no":
 		b.send(cb.Message.Chat.ID, "Хорошо, автопродление не подключено. Управлять подпиской можно в личном кабинете.")
+	case "reset_token_confirm":
+		keyboard := tgbotapi.NewInlineKeyboardMarkup(
+			tgbotapi.NewInlineKeyboardRow(
+				tgbotapi.NewInlineKeyboardButtonData("✅ Да, сбросить", "reset_token_do"),
+				tgbotapi.NewInlineKeyboardButtonData("« Отмена", "start"),
+			),
+		)
+		reply := tgbotapi.NewMessage(cb.Message.Chat.ID,
+			"⚠️ Это аннулирует текущую ссылку личного кабинета и ссылку подписки — если она уже "+
+				"добавлена в Happ или другое приложение, там нужно будет заменить её на новую. Продолжить?")
+		reply.ReplyMarkup = keyboard
+		if _, err := b.api.Send(reply); err != nil {
+			log.Printf("bot: send reset confirmation: %v", err)
+		}
+	case "reset_token_do":
+		token, err := b.db.RegenerateToken(cb.From.ID)
+		if err != nil {
+			log.Printf("bot: reset token for %d: %v", cb.From.ID, err)
+			b.send(cb.Message.Chat.ID, "⚠️ Произошла ошибка, попробуйте позже.")
+			return
+		}
+		b.send(cb.Message.Chat.ID, "✅ Ссылка сброшена.")
+		b.sendCabinetLinkMessage(cb.Message.Chat.ID, token)
 	default:
 		// if months, asset, ok := parseCryptoTariffCallback(cb.Data); ok {
 		// 	b.createCryptoInvoice(cb.Message.Chat.ID, cb.From.ID, months, asset)
