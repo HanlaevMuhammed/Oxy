@@ -154,6 +154,16 @@
 			color: var(--muted);
 		}
 
+		.warning-banner {
+			background: var(--card);
+			border: 1px solid var(--border);
+			border-left: 3px solid var(--text);
+			padding: 12px 14px;
+			font-size: 13px;
+			line-height: 1.6;
+			color: var(--text);
+		}
+
 		.btn-row {
 			display: flex;
 			gap: 10px;
@@ -290,6 +300,10 @@
 		</div>
 
 		<main>
+			<div class="warning-banner">⚠️ Если ваш провайдер МТС — используйте WiFi для захода в ЛК и добавления
+				подписки в Happ. После
+				добавления VPN работает на любом провайдере.</div>
+
 			<div class="card">
 				<div class="card-title">Ссылка подписки</div>
 				<pre class="code-block" id="subLink">{{.SubURL}}</pre>
@@ -302,7 +316,7 @@
 				<div class="card-title">Как подключить</div>
 				<ol class="steps">
 					<li><span class="step-num">1</span><span>Скачайте Happ или INCY из App Store (если недоступно —
-								смените регион App Store)</span></li>
+							смените регион App Store)</span></li>
 					<li><span class="step-num">2</span><span>Скопируйте ссылку подписки выше</span></li>
 					<li><span class="step-num">3</span><span>В приложении: добавить подписку по ссылке</span></li>
 					<li><span class="step-num">4</span><span>Нажмите подключить</span></li>

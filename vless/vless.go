@@ -99,16 +99,29 @@ type Config struct {
 	// iteration, so a user's subscription doesn't reshuffle between fetches.
 	Exits []ExitLocation
 
-	// Reality fields — unused while running plain VLESS+WS (see vless/README.md
-	// for why WS replaced Reality). Kept, not deleted, in case Reality comes
-	// back: NewManager no longer defaults Flow/Fingerprint, so reviving Reality
-	// means setting them explicitly again from main.go, same as SNI/PublicKey/
-	// ShortID already require.
-	SNI         string // Reality masquerade target
-	Fingerprint string // client TLS fingerprint, e.g. "chrome"
-	PublicKey   string // Reality public key ("pbk")
-	ShortID     string // Reality short ID ("sid")
-	Flow        string // e.g. "xtls-rprx-vision" — must be empty for WS; Vision flow has no meaning without a TLS/Reality layer underneath it, and a mismatch between what's registered server-side and what the client requests silently breaks every connection
+	// Reality — a second, TLS-look-alike inbound on RealityPort, alongside
+	// the plain WS inbound above on Port. Empty RealityInboundTag means
+	// Reality isn't deployed on this server: realityLinkFor is skipped by
+	// GenerateExitConfigs, and AddUser/RemoveUser only ever touch the WS
+	// inbound — so setting these is purely additive, existing WS-only
+	// servers keep working completely unmodified. See vless/README.md for
+	// why Reality was dropped once (a routing/UID bug unrelated to Reality
+	// or Happ, since fixed) and the deploy steps for reviving it.
+	RealityInboundTag string // tag of the Reality inbound in XRay's config.json, e.g. "vless-reality-in"
+	RealityPort       int    // public-facing port for Reality, e.g. 8444 — must differ from Port; one XRay inbound per port
+	SNI               string // Reality masquerade target's real hostname, e.g. "www.microsoft.com" — must be a genuine third-party TLS 1.3 site, NOT this service's own domain
+	Fingerprint       string // client TLS fingerprint to impersonate, e.g. "chrome"
+	PublicKey         string // Reality public key ("pbk") — the matching private key lives only in XRay's own config.json, never here
+	ShortID           string // Reality short ID ("sid")
+
+	// gRPC — a third inbound, alongside WS and (optionally) Reality: VLESS
+	// over plain HTTP/2 (no TLS — xray-core's gRPC transport only adds TLS
+	// credentials when a TLS block is configured, which this deployment
+	// doesn't set). Empty GrpcInboundTag means gRPC isn't deployed on this
+	// server — same purely-additive contract as Reality above.
+	GrpcInboundTag  string // tag of the gRPC inbound in XRay's config.json, e.g. "vless-grpc-in"
+	GrpcPort        int    // public-facing port for gRPC, e.g. 8445 — must differ from Port and RealityPort
+	GrpcServiceName string // must match streamSettings.grpcSettings.serviceName in XRay's own config.json exactly
 }
 
 // Manager provisions and revokes VLESS+Reality clients via XRay's gRPC
@@ -130,12 +143,15 @@ func NewManager(cfg Config) (*Manager, error) {
 	if cfg.InboundTag == "" {
 		cfg.InboundTag = "vless-in"
 	}
-	// No default for Flow/Fingerprint: both are Reality-specific, and
-	// defaulting Flow to "xtls-rprx-vision" here previously caused every
-	// client to be registered server-side with Vision flow even while
-	// running plain (non-Reality) VLESS — a mismatch against what the
-	// client actually requests that XRay silently rejects. Leave both
-	// empty unless the caller (main.go) sets them explicitly.
+	// No default for Fingerprint: it's Reality-specific, left empty unless
+	// the caller (main.go) sets it explicitly. There's no Flow field at
+	// all — every registration uses flow "" (see inboundRegistrations'
+	// doc comment for why XTLS Vision was tried and dropped). An earlier
+	// version of this code defaulted Flow to "xtls-rprx-vision" here,
+	// which caused every client to be registered server-side with Vision
+	// flow even while running plain (non-Reality) VLESS — a mismatch
+	// against what the client actually requests that XRay silently
+	// rejects.
 
 	conn, err := grpc.NewClient(cfg.XrayAPIAddr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
@@ -196,12 +212,75 @@ func (m *Manager) linkFor(clientUUID, fragment string) string {
 	return u.String()
 }
 
-// GenerateExitConfigs renders one vless:// link per configured exit
+// realityLinkFor renders one vless://...security=reality link for
+// clientUUID, labeled with fragment — the Reality counterpart to linkFor,
+// using the same client UUID (registered on both inbounds by AddUser) so a
+// user's WS and Reality links are always two doors to the same account,
+// not separate identities to manage.
+//
+// No flow param: no XTLS Vision — see inboundRegistrations' doc comment
+// for why (unconditionally rejects UDP sub-requests, doesn't fit this
+// relay-to-EXIT architecture). Plain Reality, same as the server side.
+func (m *Manager) realityLinkFor(clientUUID, fragment string) string {
+	query := url.Values{}
+	query.Set("type", "tcp")
+	query.Set("security", "reality")
+	query.Set("encryption", "none")
+	query.Set("sni", m.cfg.SNI)
+	query.Set("fp", m.cfg.Fingerprint)
+	query.Set("pbk", m.cfg.PublicKey)
+	query.Set("sid", m.cfg.ShortID)
+
+	u := url.URL{
+		Scheme:   "vless",
+		User:     url.User(clientUUID),
+		Host:     fmt.Sprintf("%s:%d", m.cfg.PublicHost, m.cfg.RealityPort),
+		RawQuery: query.Encode(),
+		Fragment: fragment,
+	}
+	return u.String()
+}
+
+// grpcLinkFor renders one vless://...type=grpc link for clientUUID,
+// labeled with fragment — plain VLESS over HTTP/2, no TLS (xray-core's
+// gRPC transport only adds TLS credentials when a TLS block is present in
+// streamSettings, which this deployment doesn't set — see
+// vless/README.md). Uses the same client UUID as linkFor/realityLinkFor
+// (registered on every configured inbound by AddUser).
+func (m *Manager) grpcLinkFor(clientUUID, fragment string) string {
+	query := url.Values{}
+	query.Set("type", "grpc")
+	query.Set("security", "none")
+	query.Set("encryption", "none")
+	query.Set("serviceName", m.cfg.GrpcServiceName)
+
+	u := url.URL{
+		Scheme:   "vless",
+		User:     url.User(clientUUID),
+		Host:     fmt.Sprintf("%s:%d", m.cfg.PublicHost, m.cfg.GrpcPort),
+		RawQuery: query.Encode(),
+		Fragment: fragment,
+	}
+	return u.String()
+}
+
+// GenerateExitConfigs renders vless:// links for every configured exit
 // location (m.cfg.Exits, in its configured order), using locationUUIDs to
 // look up each location's UUID (keyed by ExitLocation.Slug — see
 // db.GetVlessLocationUUIDs). A location missing from locationUUIDs is
 // skipped, not an error for the whole call — that just means it hasn't
 // been provisioned yet.
+//
+// gRPC only for now: WS is still fully provisioned (AddUser/RemoveUser
+// register every client on it via inboundRegistrations, same as always)
+// and linkFor still renders a correct WS link — it's just not called here,
+// because gRPC alone has proven more stable and there's no reason to hand
+// Happ a WS option on top of it at the moment. To bring WS back (for all
+// locations, or only specific ones), reintroduce a call to
+// `m.linkFor(clientUUID, exit.Fragment())` in the loop below; nothing else
+// needs to change. Reality stays behind Config.RealityInboundTag exactly
+// as before (currently unset/disabled — see vless/README.md's "Abandoning
+// Reality" — this loop doesn't otherwise change that).
 func (m *Manager) GenerateExitConfigs(locationUUIDs map[string]string) []string {
 	links := make([]string, 0, len(m.cfg.Exits))
 	for _, exit := range m.cfg.Exits {
@@ -209,53 +288,114 @@ func (m *Manager) GenerateExitConfigs(locationUUIDs map[string]string) []string 
 		if !ok {
 			continue
 		}
-		links = append(links, m.linkFor(clientUUID, exit.Fragment()))
+		if m.cfg.RealityInboundTag != "" {
+			links = append(links, m.realityLinkFor(clientUUID, exit.Fragment()+" (Reality)"))
+		}
+		if m.cfg.GrpcInboundTag != "" {
+			links = append(links, m.grpcLinkFor(clientUUID, exit.Fragment()))
+		}
 	}
 	return links
 }
 
-// AddUser adds a client with the given UUID to the inbound via XRay's gRPC
-// API, tracked under clientEmail(telegramID, location) — see that
-// function's doc comment for why location is part of the identity, not
-// just the UUID.
+// inboundRegistrations lists every inbound tag a client should be
+// registered on: the plain WS inbound always, plus Reality and/or gRPC
+// too once configured (see Config.RealityInboundTag/GrpcInboundTag) — so a
+// single UUID works over any of the transports interchangeably, and
+// AddUser/RemoveUser don't need their own conditional.
+//
+// Every registration uses an empty flow, on both inbounds — no XTLS
+// Vision. Vision was tried on the Reality inbound and dropped: it
+// unconditionally rejects any UDP sub-request over the connection
+// (confirmed in xray-core's own source, proxy/vless/inbound/inbound.go —
+// `case protocol.RequestCommandUDP: return errors.New(flow + " doesn't
+// support UDP")`), which real client traffic hits in practice even though
+// a quick manual test connection may not. Vision's other half — a direct
+// socket splice bypassing XRay's own buffers — is an optimization for
+// terminating the real destination directly; it doesn't apply the way
+// it's meant to here anyway, since ENTRY always re-encapsulates into a
+// fresh VLESS connection toward EXIT regardless (see
+// "The ENTRY→EXIT hop" in vless/README.md). Reality's own anti-probing
+// masquerade works fully without Vision — flow: "" is a completely normal,
+// unrestricted path in xray-core, not a degraded fallback.
+func (m *Manager) inboundRegistrations() []string {
+	tags := []string{m.cfg.InboundTag}
+	if m.cfg.RealityInboundTag != "" {
+		tags = append(tags, m.cfg.RealityInboundTag)
+	}
+	if m.cfg.GrpcInboundTag != "" {
+		tags = append(tags, m.cfg.GrpcInboundTag)
+	}
+	return tags
+}
+
+// AddUser adds a client with the given UUID to every configured inbound
+// (WS, plus Reality if enabled) via XRay's gRPC API, tracked under
+// clientEmail(telegramID, location) — see that function's doc comment for
+// why location is part of the identity, not just the UUID.
+//
+// An "already exists" error from one specific inbound is tolerated, not
+// fatal: it just means this UUID+email is already registered there (e.g.
+// SyncUsers re-adding everyone after an XRay restart, or a user who was
+// registered on WS before Reality was enabled on this server), and must
+// not stop the loop from reaching the remaining inbounds — the earlier
+// version of this function returned on the very first error, which meant
+// an "already exists" from WS (registered first) silently prevented every
+// such call from ever reaching the Reality registration at all.
 func (m *Manager) AddUser(ctx context.Context, clientUUID string, telegramID int64, location string) error {
+	email := clientEmail(telegramID, location)
 	account := &xrayvless.Account{
 		Id:         clientUUID,
-		Flow:       m.cfg.Flow,
 		Encryption: "none",
 	}
-
 	user := &protocol.User{
-		Email:   clientEmail(telegramID, location),
+		Email:   email,
 		Account: serial.ToTypedMessage(account),
 	}
 
-	req := &command.AlterInboundRequest{
-		Tag: m.cfg.InboundTag,
-		Operation: serial.ToTypedMessage(&command.AddUserOperation{
-			User: user,
-		}),
-	}
+	for _, tag := range m.inboundRegistrations() {
+		req := &command.AlterInboundRequest{
+			Tag: tag,
+			Operation: serial.ToTypedMessage(&command.AddUserOperation{
+				User: user,
+			}),
+		}
 
-	if _, err := m.client.AlterInbound(ctx, req); err != nil {
-		return fmt.Errorf("xray AlterInbound (add user): %w", err)
+		if _, err := m.client.AlterInbound(ctx, req); err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "already exists") {
+				continue
+			}
+			return fmt.Errorf("xray AlterInbound (add user, tag=%s): %w", tag, err)
+		}
 	}
 	return nil
 }
 
 // RemoveUser removes the client tracked under clientEmail(telegramID,
-// location) from the inbound via XRay's gRPC API — one location only; see
-// RemoveAllLocations to revoke every location a user has at once.
+// location) from every configured inbound — one location only; see
+// RemoveAllLocations to revoke every location a user has at once. A "not
+// found" error from one specific inbound is tolerated, not fatal: a user
+// provisioned before Reality was enabled on this server has no client
+// registered there at all, and that must not block removing them from the
+// inbound(s) they're actually on (same tolerance SyncUsers already applies
+// to AddUser's "already exists" case, for the same class of reason).
 func (m *Manager) RemoveUser(ctx context.Context, telegramID int64, location string) error {
-	req := &command.AlterInboundRequest{
-		Tag: m.cfg.InboundTag,
-		Operation: serial.ToTypedMessage(&command.RemoveUserOperation{
-			Email: clientEmail(telegramID, location),
-		}),
-	}
+	email := clientEmail(telegramID, location)
+	var errs []error
+	for _, tag := range m.inboundRegistrations() {
+		req := &command.AlterInboundRequest{
+			Tag: tag,
+			Operation: serial.ToTypedMessage(&command.RemoveUserOperation{
+				Email: email,
+			}),
+		}
 
-	if _, err := m.client.AlterInbound(ctx, req); err != nil {
-		return fmt.Errorf("xray AlterInbound (remove user): %w", err)
+		if _, err := m.client.AlterInbound(ctx, req); err != nil && !strings.Contains(strings.ToLower(err.Error()), "not found") {
+			errs = append(errs, fmt.Errorf("tag=%s: %w", tag, err))
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 	return nil
 }
@@ -417,10 +557,13 @@ func (m *Manager) rollbackToOldUUID(ctx context.Context, telegramID int64, locat
 // XRay can restart at any point while oxy keeps running, not just the
 // other way around. Re-adding an already-registered UUID is expected to
 // happen on most calls (most users didn't just get dropped) and is not
-// treated as a failure: XRay's validator rejects a duplicate email with
-// an "already exists" error (confirmed against xray-core's own source,
-// proxy/vless/validator.go — Add is not silently idempotent), which this
-// specifically detects and counts separately from real failures.
+// treated as a failure: AddUser itself tolerates "already exists" per
+// inbound (see its own doc comment — XRay's validator rejects a duplicate
+// email with that error, confirmed against xray-core's own source,
+// proxy/vless/validator.go), so a run where nothing actually needed
+// re-adding looks identical here to one where everything did; only a
+// genuine failure (XRay unreachable, a malformed UUID, etc.) is counted
+// separately.
 //
 // Errors for individual users are logged and skipped, not returned — one
 // bad row, or XRay being briefly unreachable, must not stop the rest of
@@ -433,25 +576,22 @@ func (m *Manager) SyncUsers(database *db.DB) error {
 		return fmt.Errorf("load provisioned locations: %w", err)
 	}
 
-	var added, alreadyRegistered, failed int
+	var ok, failed int
 	for _, loc := range locations {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err := m.AddUser(ctx, loc.UUID, loc.TelegramID, loc.Location)
 		cancel()
 
-		switch {
-		case err == nil:
-			added++
-		case strings.Contains(strings.ToLower(err.Error()), "already exists"):
-			alreadyRegistered++
-		default:
+		if err != nil {
 			failed++
 			m.logger.Printf("sync users: add telegram_id=%d location=%s uuid=%s: %v", loc.TelegramID, loc.Location, loc.UUID, err)
+			continue
 		}
+		ok++
 	}
 
-	m.logger.Printf("sync users: %d re-registered, %d already registered, %d failed (of %d total)",
-		added, alreadyRegistered, failed, len(locations))
+	m.logger.Printf("sync users: %d registered (added or already present), %d failed (of %d total)",
+		ok, failed, len(locations))
 	return nil
 }
 

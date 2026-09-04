@@ -71,6 +71,91 @@
         }
       },
       "tag": "vless-in"
+    },
+    {
+      "listen": "0.0.0.0",
+      "port": 8444,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "79061cd1-6920-42a9-bfc6-57ed45a5552a",
+            "email": "seed-loc-netherlands@oxyproxy.internal"
+          },
+          {
+            "id": "07491812-602f-4dc0-983e-58d7e381cd23",
+            "email": "seed-loc-london@oxyproxy.internal"
+          },
+          {
+            "id": "ffa65473-6f9f-4bbc-b092-68d25a15fa25",
+            "email": "seed-loc-helsinki@oxyproxy.internal"
+          },
+          {
+            "id": "6099222c-4430-4a5c-bbd1-9eaeade93dc1",
+            "email": "seed-loc-paris@oxyproxy.internal"
+          },
+          {
+            "id": "9d84eddb-ee12-469b-84af-fd4f2584956d",
+            "email": "seed-loc-vienna@oxyproxy.internal"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "realitySettings": {
+          "show": false,
+          "dest": "www.microsoft.com:443",
+          "xver": 0,
+          "serverNames": [
+            "www.microsoft.com"
+          ],
+          "privateKey": "mGTVxbhCly_peXBx3U8lL_O_pk_eIOZlI2JdjY8mX30",
+          "shortIds": [
+            "40ef17d5d9ef84f5"
+          ]
+        }
+      },
+      "tag": "vless-reality-in"
+    },
+    {
+      "listen": "0.0.0.0",
+      "port": 8445,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "79061cd1-6920-42a9-bfc6-57ed45a5552a",
+            "email": "seed-loc-netherlands@oxyproxy.internal"
+          },
+          {
+            "id": "07491812-602f-4dc0-983e-58d7e381cd23",
+            "email": "seed-loc-london@oxyproxy.internal"
+          },
+          {
+            "id": "ffa65473-6f9f-4bbc-b092-68d25a15fa25",
+            "email": "seed-loc-helsinki@oxyproxy.internal"
+          },
+          {
+            "id": "6099222c-4430-4a5c-bbd1-9eaeade93dc1",
+            "email": "seed-loc-paris@oxyproxy.internal"
+          },
+          {
+            "id": "9d84eddb-ee12-469b-84af-fd4f2584956d",
+            "email": "seed-loc-vienna@oxyproxy.internal"
+          }
+        ],
+        "decryption": "none"
+      },
+      "streamSettings": {
+        "network": "grpc",
+        "security": "none",
+        "grpcSettings": {
+          "serviceName": "vless-grpc"
+        }
+      },
+      "tag": "vless-grpc-in"
     }
   ],
   "outbounds": [
@@ -236,7 +321,9 @@
       {
         "type": "field",
         "inboundTag": [
-          "vless-in"
+          "vless-in",
+          "vless-reality-in",
+          "vless-grpc-in"
         ],
         "outboundTag": "to-netherlands"
       }

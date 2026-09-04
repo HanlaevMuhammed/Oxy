@@ -1,6 +1,7 @@
 package bot
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -70,6 +71,14 @@ type Bot struct {
 	// cleanup sweep for what stays a small map in practice.
 	startMu   sync.Mutex
 	startSeen map[int64]time.Time
+
+	// promoMu guards awaitingPromo — the set of telegram IDs currently
+	// expected to reply with a promo code (see handleCallback's
+	// "promo_prompt" case and Run's dispatch). In memory only: a restart
+	// just means an in-flight "enter your code" prompt needs the button
+	// pressed again, same tradeoff as sessions/pending logins in admin.
+	promoMu       sync.Mutex
+	awaitingPromo map[int64]bool
 }
 
 // New creates a Bot, validating the token against the Telegram API. All
@@ -93,13 +102,14 @@ func New(cfg Config, database *db.DB, wgManager *wg.Manager) (*Bot, error) {
 	}
 
 	return &Bot{
-		api:       api,
-		db:        database,
-		wg:        wgManager,
-		cfg:       cfg,
-		cryptoBot: payment.NewCryptoBotAPI(cfg.CryptoBotToken),
-		platega:   payment.NewPlategaAPI(cfg.PlategaMerchantID, cfg.PlategaSecret),
-		startSeen: make(map[int64]time.Time),
+		api:           api,
+		db:            database,
+		wg:            wgManager,
+		cfg:           cfg,
+		cryptoBot:     payment.NewCryptoBotAPI(cfg.CryptoBotToken),
+		platega:       payment.NewPlategaAPI(cfg.PlategaMerchantID, cfg.PlategaSecret),
+		startSeen:     make(map[int64]time.Time),
+		awaitingPromo: make(map[int64]bool),
 	}, nil
 }
 
@@ -116,6 +126,28 @@ func (b *Bot) recentlyStarted(telegramID int64) bool {
 	last, seen := b.startSeen[telegramID]
 	b.startSeen[telegramID] = now
 	return seen && now.Sub(last) < startDebounce
+}
+
+// markAwaitingPromo records that telegramID's next plain-text message
+// should be treated as a promo code entry rather than ignored (see Run's
+// dispatch and consumeAwaitingPromo) — set when they press "🎟 Промокод".
+func (b *Bot) markAwaitingPromo(telegramID int64) {
+	b.promoMu.Lock()
+	defer b.promoMu.Unlock()
+	b.awaitingPromo[telegramID] = true
+}
+
+// consumeAwaitingPromo reports whether telegramID was waiting to enter a
+// promo code, clearing that state unconditionally either way — a single
+// plain-text reply (valid code or not) always ends the "enter your code"
+// mode, so a stray later message isn't misread as another attempt without
+// the button being pressed again.
+func (b *Bot) consumeAwaitingPromo(telegramID int64) bool {
+	b.promoMu.Lock()
+	defer b.promoMu.Unlock()
+	waiting := b.awaitingPromo[telegramID]
+	delete(b.awaitingPromo, telegramID)
+	return waiting
 }
 
 // Username returns the bot's own @username, resolved via getMe on startup.
@@ -150,6 +182,8 @@ func (b *Bot) Run() {
 		switch {
 		case update.Message != nil && update.Message.IsCommand():
 			b.handleCommand(update.Message)
+		case update.Message != nil && b.consumeAwaitingPromo(update.Message.From.ID):
+			b.handlePromoCodeInput(update.Message)
 		case update.CallbackQuery != nil:
 			b.handleCallback(update.CallbackQuery)
 		}
@@ -203,7 +237,6 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 		return
 	}
 
-	var token string
 	if user == nil {
 		// The account is created immediately, regardless of channel
 		// membership — trial eligibility no longer gates whether someone
@@ -219,7 +252,6 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 			b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
 			return
 		}
-		token = user.Token
 
 		// Recorded now, before this user has done anything referral-worthy,
 		// so it's in place by the time a later /start reaches the
@@ -233,84 +265,135 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 		}
 
 		b.sendTrialOffer(chatID)
+		b.finishStart(telegramID, chatID, user.Token, payArg)
+		return
+	}
+
+	// One-time gate for existing accounts only — a brand-new user (the
+	// branch above) never had a pre-gRPC WS subscription to begin with, so
+	// there's nothing for them to re-add. Everything past this point
+	// (token issuance, trial checks, the cabinet link itself) waits until
+	// they've acknowledged it via handleCallback's "grpc_update_ack" case,
+	// which re-enters through continueStartForExistingUser below — an
+	// affected user must not see the cabinet link (with its now-stale
+	// implied "just use this") before seeing the notice that it changed.
+	if !user.GrpcUpdateNotified {
+		b.sendGrpcUpdatePrompt(chatID)
+		return
+	}
+
+	b.continueStartForExistingUser(telegramID, chatID, user, payArg)
+}
+
+// sendGrpcUpdatePrompt shows the one-time WS-to-gRPC migration notice with
+// a single "Принял ✅" acknowledgement button — see handleStart's gate and
+// handleCallback's "grpc_update_ack" case, which is what actually lets the
+// user through to the cabinet link afterward.
+func (b *Bot) sendGrpcUpdatePrompt(chatID int64) {
+	keyboard := tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("Принял ✅", "grpc_update_ack"),
+		),
+	)
+	reply := tgbotapi.NewMessage(chatID, grpcUpdateMessage)
+	reply.ReplyMarkup = keyboard
+	if _, err := b.api.Send(reply); err != nil {
+		log.Printf("bot: send grpc update prompt: %v", err)
+	}
+}
+
+// continueStartForExistingUser runs the token/trial-notice logic for an
+// existing user who is clear of the gRPC update gate — either because
+// they'd already acknowledged it on a previous /start, or because
+// handleCallback's "grpc_update_ack" case just marked them notified this
+// moment — then sends the cabinet link. Shared by both call sites so
+// there's exactly one place this logic can drift.
+func (b *Bot) continueStartForExistingUser(telegramID, chatID int64, user *db.User, payArg string) {
+	var token string
+	var err error
+
+	if user.IsActive() {
+		// Active subscribers keep their existing token — regenerating it
+		// here would immediately break the /api/sub (or /api/clash) URL
+		// already pasted into their VPN client, which re-polls that exact
+		// URL on a schedule and has no way to learn a new one on its own
+		// (see subscription/clashSub in web/handler.go). Use "🔄 Сбросить
+		// ссылку" (see handleCallback's reset_token_do case) if a fresh
+		// token is actually needed.
+		token = user.Token
+		log.Printf("bot: handleStart: telegram_id=%d active subscription — keeping existing token", telegramID)
 	} else {
-		if user.IsActive() {
-			// Active subscribers keep their existing token — regenerating
-			// it here would immediately break the /api/sub (or
-			// /api/clash) URL already pasted into their VPN client, which
-			// re-polls that exact URL on a schedule and has no way to
-			// learn a new one on its own (see subscription/clashSub in
-			// web/handler.go). Use "🔄 Сбросить ссылку" (see
-			// handleCallback's reset_token_do case) if a fresh token is
-			// actually needed.
-			token = user.Token
-			log.Printf("bot: handleStart: telegram_id=%d active subscription — keeping existing token", telegramID)
-		} else {
-			// No active subscription (a lapsed one, or an existing account
-			// that never had one) — nothing currently depends on the old
-			// token staying valid, so refresh it on every /start same as
-			// before.
-			token, err = b.db.RegenerateToken(telegramID)
-			if err != nil {
-				log.Printf("bot: regenerate token for %d: %v", telegramID, err)
-				b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
-				return
-			}
-			log.Printf("bot: handleStart: telegram_id=%d no active subscription — token regenerated", telegramID)
+		// No active subscription (a lapsed one, or an existing account
+		// that never had one) — nothing currently depends on the old
+		// token staying valid, so refresh it on every /start same as
+		// before.
+		token, err = b.db.RegenerateToken(telegramID)
+		if err != nil {
+			log.Printf("bot: regenerate token for %d: %v", telegramID, err)
+			b.send(chatID, "⚠️ Произошла ошибка, попробуйте позже.")
+			return
 		}
+		log.Printf("bot: handleStart: telegram_id=%d no active subscription — token regenerated", telegramID)
+	}
 
-		if !user.TrialUsed && !user.IsActive() {
-			// Shown on every /start while still eligible, not just the one
-			// right after account creation — e.g. if the user deleted the
-			// chat and lost the original offer, this is their only reminder
-			// that subscribing to the channel gets them a trial.
-			b.sendTrialOffer(chatID)
+	if !user.TrialUsed && !user.IsActive() {
+		// Shown on every /start while still eligible, not just the one
+		// right after account creation — e.g. if the user deleted the
+		// chat and lost the original offer, this is their only reminder
+		// that subscribing to the channel gets them a trial.
+		b.sendTrialOffer(chatID)
 
-			// Re-checked on every /start until granted: this account was
-			// created before we knew whether they'd subscribed (see above),
-			// so this is the first point where membership can be confirmed.
-			// Fails closed on a check error, same as the trial always has.
-			// The !IsActive() guard matters now that account creation no
-			// longer implies trial granting: a user can pay via the cabinet
-			// without ever claiming a trial, and must not have that paid
-			// time overwritten with a 72h trial if they later subscribe to
-			// the channel and press /start again.
-			subscribed, err := b.isChannelMember(telegramID)
-			if err != nil {
-				log.Printf("bot: check channel membership for %d: %v", telegramID, err)
-			}
-			if subscribed {
-				trialExpiresAt := time.Now().Add(72 * time.Hour)
-				if err := b.db.SetTrialUsed(telegramID); err != nil {
-					log.Printf("bot: set trial used for %d: %v", telegramID, err)
-				}
-				if err := b.db.UpdateExpiry(telegramID, trialExpiresAt); err != nil {
-					log.Printf("bot: activate trial for %d: %v", telegramID, err)
-				}
-				user.TrialUsed = true
-				user.ExpiresAt = trialExpiresAt
-
-				// Referral bonuses are no longer credited here — only on a
-				// referred user's first real payment (see
-				// db.CreditReferralForPayment, called from
-				// web.Handler.afterPaymentActivation). The free trial isn't
-				// a strong enough signal that a referral was worth
-				// anything; someone can claim it and never pay at all.
-
-				b.send(chatID, fmt.Sprintf(
-					"🎉 Вам активирован бесплатный пробный период на 3 дня! Подписка активна до %s (МСК).",
-					trialExpiresAt.Format("02.01.2006 15:04"),
-				))
-			}
+		// Re-checked on every /start until granted: this account was
+		// created before we knew whether they'd subscribed (see above),
+		// so this is the first point where membership can be confirmed.
+		// Fails closed on a check error, same as the trial always has.
+		// The !IsActive() guard matters now that account creation no
+		// longer implies trial granting: a user can pay via the cabinet
+		// without ever claiming a trial, and must not have that paid
+		// time overwritten with a 72h trial if they later subscribe to
+		// the channel and press /start again.
+		subscribed, err := b.isChannelMember(telegramID)
+		if err != nil {
+			log.Printf("bot: check channel membership for %d: %v", telegramID, err)
 		}
+		if subscribed {
+			trialExpiresAt := time.Now().Add(72 * time.Hour)
+			if err := b.db.SetTrialUsed(telegramID); err != nil {
+				log.Printf("bot: set trial used for %d: %v", telegramID, err)
+			}
+			if err := b.db.UpdateExpiry(telegramID, trialExpiresAt); err != nil {
+				log.Printf("bot: activate trial for %d: %v", telegramID, err)
+			}
+			user.TrialUsed = true
+			user.ExpiresAt = trialExpiresAt
 
-		text, ok := trialNotice(user)
-		log.Printf("bot: handleStart: telegram_id=%d trialNotice sent=%v", telegramID, ok)
-		if ok {
-			b.send(chatID, text)
+			// Referral bonuses are no longer credited here — only on a
+			// referred user's first real payment (see
+			// db.CreditReferralForPayment, called from
+			// web.Handler.afterPaymentActivation). The free trial isn't
+			// a strong enough signal that a referral was worth
+			// anything; someone can claim it and never pay at all.
+
+			b.send(chatID, fmt.Sprintf(
+				"🎉 Вам активирован бесплатный пробный период на 3 дня! Подписка активна до %s (МСК).",
+				trialExpiresAt.Format("02.01.2006 15:04"),
+			))
 		}
 	}
 
+	text, ok := trialNotice(user)
+	log.Printf("bot: handleStart: telegram_id=%d trialNotice sent=%v", telegramID, ok)
+	if ok {
+		b.send(chatID, text)
+	}
+
+	b.finishStart(telegramID, chatID, token, payArg)
+}
+
+// finishStart sends the cabinet link message and, for a genuine /start
+// deep link, continues into the payment flow — the common tail for both a
+// brand-new user and an existing one who's clear of the gRPC update gate.
+func (b *Bot) finishStart(telegramID, chatID int64, token, payArg string) {
 	log.Printf("bot: handleStart: telegram_id=%d sending cabinet link message", telegramID)
 	b.sendCabinetLinkMessage(chatID, token)
 
@@ -326,13 +409,42 @@ func (b *Bot) handleStart(telegramID, chatID int64, payArg string) {
 // message with the standard action keyboard — shared by handleStart (every
 // /start) and the explicit reset flow below (handleCallback's
 // reset_token_do case), so the two can't drift apart.
+// mtsWarning tells MTS subscribers to add their Happ subscription over
+// WiFi rather than MTS's own mobile data — MTS blocks the direct HTTPS
+// connection Happ needs for that one-time step, but the VPN tunnel itself
+// works fine on any provider (including MTS) once it's actually added.
+// Shown alongside the cabinet link since that's the moment someone's about
+// to go add the subscription.
+const mtsWarning = "⚠️ Если ваш провайдер МТС — используйте WiFi для захода в ЛК и добавления подписки в Happ. После добавления VPN работает на любом провайдере."
+
+// grpcUpdateMessage is shown exactly once per existing user (see
+// db.User.GrpcUpdateNotified, handleStart's gate, and
+// continueStartForExistingUser) after the WS-to-gRPC protocol switch —
+// their old Happ subscription entry stops working the moment they
+// re-fetch it (a fresh /api/sub only ever contains gRPC links now), so
+// this has to actually reach them, and be acknowledged, before that
+// surprises them as "VPN stopped working" with no explanation. Step 1
+// references the "🔄 Сбросить ссылку" button on the cabinet-link message
+// the user only sees after acknowledging this one (see
+// sendCabinetLinkMessage) — the instructions are written assuming that
+// order.
+const grpcUpdateMessage = "‼️ Внимание ‼️\n\n" +
+	"Мы провели масштабное обновление протоколов и перешли на новый протокол gRPC. ВПН стал быстрее и стабильнее. \n\n" +
+	"👇 Что нужно сделать:\n\n" +
+	"1) Нажмите \"🔄 Сбросить ссылку\"\n" +
+	"2) Получите новую ссылку в личном кабинете\n" +
+	"3) Удалите старую подписку в Happ\n" +
+	"4) Добавьте новую ссылку из кабинета\n\n" +
+	"Старые конфигурации поддерживаться не будут."
+
 func (b *Bot) sendCabinetLinkMessage(chatID int64, token string) {
 	link := fmt.Sprintf("%s/lk/%s", b.cfg.Domain, token)
 	text := fmt.Sprintf(
 		"Для входа в личный кабинет Oxy Proxy перейдите по ссылке ниже. \n(Ссылка действует ограниченное время, "+
 			"при необходимости получите новую ссылку, нажав на кнопку\n "+"\"🔐 Личный кабинет\")\n\n"+
-			"👉 %s 👈",
-		link,
+			"👉 %s 👈\n\n"+
+			"%s",
+		link, mtsWarning,
 	)
 
 	keyboard := tgbotapi.NewInlineKeyboardMarkup(
@@ -345,6 +457,7 @@ func (b *Bot) sendCabinetLinkMessage(chatID int64, token string) {
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🎁 Партнёрская программа", "referral"),
+			tgbotapi.NewInlineKeyboardButtonData("🎟 Промокод", "promo_prompt"),
 		),
 		tgbotapi.NewInlineKeyboardRow(
 			tgbotapi.NewInlineKeyboardButtonData("🔄 Сбросить ссылку", "reset_token_confirm"),
@@ -355,6 +468,62 @@ func (b *Bot) sendCabinetLinkMessage(chatID int64, token string) {
 	reply.ReplyMarkup = keyboard
 	if _, err := b.api.Send(reply); err != nil {
 		log.Printf("bot: send cabinet link message: %v", err)
+	}
+}
+
+// backToMenuKeyboard is the single "« Назад" button shown on the promo
+// code prompt and its result — returns to the main cabinet-link menu via
+// the same "start" callback the help screen's back button already uses.
+func backToMenuKeyboard() tgbotapi.InlineKeyboardMarkup {
+	return tgbotapi.NewInlineKeyboardMarkup(
+		tgbotapi.NewInlineKeyboardRow(
+			tgbotapi.NewInlineKeyboardButtonData("« Назад", "start"),
+		),
+	)
+}
+
+// handlePromoCodeInput handles the plain-text reply after "🎟 Промокод" —
+// consumeAwaitingPromo (see Run's dispatch) has already confirmed this
+// user was actually asked for a code, so any text here is treated as one
+// attempt, valid or not; trying again means pressing the button again.
+func (b *Bot) handlePromoCodeInput(msg *tgbotapi.Message) {
+	telegramID := msg.From.ID
+	chatID := msg.Chat.ID
+	code := strings.TrimSpace(msg.Text)
+
+	days, err := b.db.RedeemPromoCode(code, telegramID)
+	if err != nil {
+		if !errors.Is(err, db.ErrPromoCodeNotFound) && !errors.Is(err, db.ErrPromoCodeExhausted) && !errors.Is(err, db.ErrPromoCodeAlreadyUsed) {
+			log.Printf("bot: redeem promo code for %d: %v", telegramID, err)
+		}
+		reply := tgbotapi.NewMessage(chatID, "❌ Промокод неверный.")
+		reply.ReplyMarkup = backToMenuKeyboard()
+		if _, err := b.api.Send(reply); err != nil {
+			log.Printf("bot: send promo code rejection: %v", err)
+		}
+		return
+	}
+
+	if err := b.db.ExtendSubscription(telegramID, days); err != nil {
+		log.Printf("bot: extend subscription for %d after promo redemption: %v", telegramID, err)
+		b.send(chatID, "⚠️ Промокод принят, но не удалось начислить дни. Напишите в поддержку.")
+		return
+	}
+
+	user, err := b.db.GetByTelegramID(telegramID)
+	if err != nil || user == nil {
+		log.Printf("bot: reload user %d after promo redemption: %v", telegramID, err)
+		b.send(chatID, fmt.Sprintf("✅ Промокод активирован! Начислено %d дней.", days))
+		return
+	}
+
+	reply := tgbotapi.NewMessage(chatID, fmt.Sprintf(
+		"✅ Промокод активирован! Начислено %d дней. Ваша подписка продлена до %s.",
+		days, user.ExpiresAt.Format("02.01.2006"),
+	))
+	reply.ReplyMarkup = backToMenuKeyboard()
+	if _, err := b.api.Send(reply); err != nil {
+		log.Printf("bot: send promo code confirmation: %v", err)
 	}
 }
 
@@ -777,6 +946,13 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		log.Printf("bot: ack callback: %v", err)
 	}
 
+	// Pressing ANY button — "« Назад" included — cancels a pending "enter
+	// your code" prompt, so a later, unrelated plain-text message (e.g.
+	// after navigating away) never gets misread as a promo code attempt.
+	// The "promo_prompt" case below re-sets this fresh if that's what was
+	// actually pressed.
+	b.consumeAwaitingPromo(cb.From.ID)
+
 	switch cb.Data {
 	case "help":
 		keyboard := tgbotapi.NewInlineKeyboardMarkup(
@@ -886,6 +1062,27 @@ func (b *Bot) handleCallback(cb *tgbotapi.CallbackQuery) {
 		}
 		b.send(cb.Message.Chat.ID, "✅ Ссылка сброшена.")
 		b.sendCabinetLinkMessage(cb.Message.Chat.ID, token)
+	case "promo_prompt":
+		b.markAwaitingPromo(cb.From.ID)
+		reply := tgbotapi.NewMessage(cb.Message.Chat.ID, "Введите промокод:")
+		reply.ReplyMarkup = backToMenuKeyboard()
+		if _, err := b.api.Send(reply); err != nil {
+			log.Printf("bot: send promo code prompt: %v", err)
+		}
+	case "grpc_update_ack":
+		telegramID := cb.From.ID
+		if err := b.db.MarkGrpcUpdateNotified(telegramID); err != nil {
+			log.Printf("bot: mark grpc update notified for %d: %v", telegramID, err)
+		}
+		user, err := b.db.GetByTelegramID(telegramID)
+		if err != nil || user == nil {
+			log.Printf("bot: reload user %d after grpc update ack: %v", telegramID, err)
+			b.send(cb.Message.Chat.ID, "⚠️ Произошла ошибка, попробуйте позже.")
+			return
+		}
+		// payArg "" — an acknowledgement isn't a fresh /start deep link, so
+		// there's no ?start=pay argument to carry through here.
+		b.continueStartForExistingUser(telegramID, cb.Message.Chat.ID, user, "")
 	default:
 		// if months, asset, ok := parseCryptoTariffCallback(cb.Data); ok {
 		// 	b.createCryptoInvoice(cb.Message.Chat.ID, cb.From.ID, months, asset)

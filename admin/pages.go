@@ -272,3 +272,74 @@ func (h *Handler) alertsPage(w http.ResponseWriter, r *http.Request) {
 		Alerts:    alerts,
 	})
 }
+
+type promoPageView struct {
+	CSRFToken string
+	Error     string
+	Codes     []db.PromoCode
+}
+
+// promoPage handles GET /admin/promo — the promo code creation form plus
+// every code ever created, newest first.
+func (h *Handler) promoPage(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFromContext(r)
+
+	codes, err := h.db.ListPromoCodes()
+	if err != nil {
+		log.Printf("admin: list promo codes: %v", err)
+	}
+
+	renderHTML(w, h.templates, "promo.html", promoPageView{
+		CSRFToken: sess.csrfToken,
+		Codes:     codes,
+	})
+}
+
+// createPromoHandler handles POST /admin/promo/create. Re-renders the
+// promo page with an inline error on bad input, matching how the rest of
+// the admin panel reports form mistakes, rather than a bare 400 — an
+// operator filling this out gets to see what they typed and fix the
+// specific field, not just retype the whole thing.
+func (h *Handler) createPromoHandler(w http.ResponseWriter, r *http.Request) {
+	sess := sessionFromContext(r)
+
+	code := strings.TrimSpace(r.FormValue("code"))
+	days, daysErr := strconv.Atoi(r.FormValue("days"))
+	maxUses, usesErr := strconv.Atoi(r.FormValue("max_uses"))
+
+	var formErr string
+	switch {
+	case code == "":
+		formErr = "код не может быть пустым"
+	case daysErr != nil || days <= 0:
+		formErr = "количество дней должно быть положительным числом"
+	case usesErr != nil || maxUses <= 0:
+		formErr = "лимит использований должен быть положительным числом"
+	}
+
+	if formErr == "" {
+		if err := h.db.CreatePromoCode(code, days, maxUses); err != nil {
+			log.Printf("admin: create promo code %q: %v", code, err)
+			if strings.Contains(strings.ToLower(err.Error()), "unique") {
+				formErr = "такой код уже существует"
+			} else {
+				formErr = "внутренняя ошибка"
+			}
+		}
+	}
+
+	if formErr != "" {
+		codes, err := h.db.ListPromoCodes()
+		if err != nil {
+			log.Printf("admin: list promo codes: %v", err)
+		}
+		renderHTML(w, h.templates, "promo.html", promoPageView{
+			CSRFToken: sess.csrfToken,
+			Error:     formErr,
+			Codes:     codes,
+		})
+		return
+	}
+
+	http.Redirect(w, r, "/admin/promo", http.StatusSeeOther)
+}

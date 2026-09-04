@@ -65,13 +65,25 @@ type Config struct {
 	VlessPublicHost string `yaml:"vless_public_host"`
 	VlessPort       int    `yaml:"vless_port"`
 	VlessWSPath     string `yaml:"vless_ws_path"`
-	// Reality fields — not currently applied (see vless/README.md); kept so
-	// reviving Reality later doesn't mean re-deriving this config from
-	// scratch. The private key itself never appears here, same as
-	// WireGuard's server private key never appears in this app's config.
-	VlessPublicKey string `yaml:"vless_public_key"`
-	VlessShortID   string `yaml:"vless_short_id"`
-	VlessSNI       string `yaml:"vless_sni"`
+	// Reality — a second, TLS-look-alike inbound alongside plain WS (see
+	// vless/README.md). VlessRealityPort == 0 means Reality isn't deployed
+	// on this server: main.go leaves vless.Config.RealityInboundTag empty,
+	// which makes every Reality-specific code path a no-op — WS keeps
+	// working completely unaffected either way. The private key itself
+	// never appears here, same as WireGuard's server private key never
+	// appears in this app's config — only in XRay's own config.json.
+	VlessRealityPort int    `yaml:"vless_reality_port"`
+	VlessFingerprint string `yaml:"vless_fingerprint"`
+	VlessPublicKey   string `yaml:"vless_public_key"`
+	VlessShortID     string `yaml:"vless_short_id"`
+	VlessSNI         string `yaml:"vless_sni"`
+
+	// gRPC — a third inbound, alongside WS (and optionally Reality): plain
+	// VLESS over HTTP/2, no TLS, no Reality keys, harder for DPI to single
+	// out than raw WS. VlessGrpcPort == 0 means gRPC isn't deployed on this
+	// server, same additive contract as Reality above.
+	VlessGrpcPort        int    `yaml:"vless_grpc_port"`
+	VlessGrpcServiceName string `yaml:"vless_grpc_service_name"`
 
 	// Exits lists the EXIT locations users can pick, keyed by lowercase
 	// slug (e.g. "netherlands", "london") — that key becomes
@@ -238,21 +250,56 @@ func main() {
 	// answers 503 instead of being wired up.
 	var vlessManager *vless.Manager
 	if cfg.XrayEnabled {
+		// realityInboundTag/grpcInboundTag left empty (that transport off)
+		// unless its port is actually configured — see
+		// vless.Config.RealityInboundTag/GrpcInboundTag's own comments for
+		// why this is what keeps each transport fully additive.
+		var realityInboundTag string
+		if cfg.VlessRealityPort != 0 {
+			realityInboundTag = "vless-reality-in"
+		}
+		var grpcInboundTag string
+		if cfg.VlessGrpcPort != 0 {
+			grpcInboundTag = "vless-grpc-in"
+		}
+		fingerprint := cfg.VlessFingerprint
+		if fingerprint == "" {
+			fingerprint = "chrome"
+		}
+		grpcServiceName := cfg.VlessGrpcServiceName
+		if grpcServiceName == "" {
+			grpcServiceName = "vless-grpc"
+		}
+
 		vlessManager, err = vless.NewManager(vless.Config{
-			XrayAPIAddr: cfg.XrayAPIAddr,
-			PublicHost:  cfg.VlessPublicHost,
-			Port:        cfg.VlessPort,
-			WSPath:      cfg.VlessWSPath,
-			SNI:         cfg.VlessSNI,
-			PublicKey:   cfg.VlessPublicKey,
-			ShortID:     cfg.VlessShortID,
-			Exits:       exitLocations(cfg.Exits),
+			XrayAPIAddr:       cfg.XrayAPIAddr,
+			PublicHost:        cfg.VlessPublicHost,
+			Port:              cfg.VlessPort,
+			WSPath:            cfg.VlessWSPath,
+			RealityInboundTag: realityInboundTag,
+			RealityPort:       cfg.VlessRealityPort,
+			SNI:               cfg.VlessSNI,
+			Fingerprint:       fingerprint,
+			PublicKey:         cfg.VlessPublicKey,
+			ShortID:           cfg.VlessShortID,
+			GrpcInboundTag:    grpcInboundTag,
+			GrpcPort:          cfg.VlessGrpcPort,
+			GrpcServiceName:   grpcServiceName,
+			Exits:             exitLocations(cfg.Exits),
 		})
 		if err != nil {
 			log.Printf("warning: vless/xray not available: %v", err)
 			vlessManager = nil
 		} else {
-			log.Println("vless/xray manager initialized")
+			// Logged explicitly, not just inferred from config: this is the
+			// single fastest way to confirm what a RUNNING process actually
+			// loaded, as opposed to what config.yaml or the source on disk
+			// currently say — a stale binary or an out-of-sync deployed
+			// config.yaml (gitignored, never auto-synced from this repo)
+			// will show up here immediately instead of needing a full
+			// end-to-end subscription fetch to notice.
+			log.Printf("vless/xray manager initialized (reality=%v grpc=%v)",
+				realityInboundTag != "", grpcInboundTag != "")
 		}
 	}
 

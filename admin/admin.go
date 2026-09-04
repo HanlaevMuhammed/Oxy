@@ -156,6 +156,8 @@ func (h *Handler) Routes() chi.Router {
 		r.Get("/security", h.securityPage)
 		r.Post("/security/ban", h.banIPHandler)
 		r.Post("/security/unban", h.unbanIPHandler)
+		r.Get("/promo", h.promoPage)
+		r.Post("/promo/create", h.createPromoHandler)
 	})
 
 	return r

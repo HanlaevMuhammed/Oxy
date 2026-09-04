@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<title>Промокоды — Oxy Admin</title>
+	{{template "adminStyle"}}
+</head>
+
+<body>
+	<div class="page">
+		{{template "adminNav" .}}
+		<h1>Промокоды</h1>
+
+		<div class="card">
+			<div class="card-title">Создать промокод</div>
+			{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
+			<form method="post" action="/admin/promo/create" class="row">
+				<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+				<input class="field" type="text" name="code" placeholder="КОД" style="max-width:200px;" required>
+				<input class="field" type="number" name="days" placeholder="Дней" min="1" style="max-width:120px;" required>
+				<input class="field" type="number" name="max_uses" placeholder="Лимит использований" value="1" min="1"
+					style="max-width:180px;" required>
+				<button class="btn" type="submit">Создать</button>
+			</form>
+		</div>
+
+		<div class="card">
+			<div class="card-title">Все промокоды</div>
+			{{if .Codes}}
+			<table>
+				<tr>
+					<th>Код</th>
+					<th>Дней</th>
+					<th>Использован</th>
+					<th>Создан</th>
+				</tr>
+				{{range .Codes}}
+				<tr>
+					<td class="mono">{{.Code}}</td>
+					<td>{{.Days}}</td>
+					<td>
+						{{if ge .UsedCount .MaxUses}}
+						<span class="badge crit">{{.UsedCount}} / {{.MaxUses}}</span>
+						{{else}}
+						<span class="badge ok">{{.UsedCount}} / {{.MaxUses}}</span>
+						{{end}}
+					</td>
+					<td class="mono muted">{{.CreatedAt.Format "02.01.2006 15:04"}}</td>
+				</tr>
+				{{end}}
+			</table>
+			{{else}}
+			<p class="muted">Промокодов ещё нет.</p>
+			{{end}}
+		</div>
+	</div>
+</body>
+
+</html>

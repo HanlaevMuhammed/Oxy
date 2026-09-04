@@ -3,9 +3,18 @@
 A second, harder-to-fingerprint transport to the same server, alongside
 WireGuard — not a replacement for it. Nothing under `wg/` was touched.
 
-**Current state: plain VLESS over WebSocket, no TLS/Reality, port 443.**
-This replaced a Reality-based setup — see "Why Reality was dropped" below
-before reviving it, since the actual failure wasn't Reality's fault.
+**Current state: VLESS+WS on port 443 (no TLS), plus VLESS+gRPC on port
+8445** — a third front door for the same account, not a replacement.
+Reality (port 8444) was tried, worked, then abandoned — see "Why Reality
+was dropped", "Reviving Reality", and "Abandoning Reality" below for the
+full arc; `vless_reality_port: 0` in config.yaml keeps it off while
+leaving all the code and `entry-config.json`'s Reality inbound in place,
+in case it's ever worth retrying. `vless.Config.RealityInboundTag`/
+`GrpcInboundTag` empty (the default, when the corresponding port is
+0/unset in config.yaml) disables that transport entirely and falls back
+to whatever else is enabled — WS at minimum — so this is safe to deploy to
+a server that hasn't had `entry-config.json`'s Reality/gRPC inbounds
+applied yet.
 
 ## What's here
 
@@ -74,6 +83,145 @@ only — if any other daemon on ENTRY ever gets configured to run as
 the mark rule can't distinguish by anything other than UID. Give new
 daemons their own dedicated users rather than defaulting to `nobody`.
 
+## Reviving Reality
+
+Done: Reality is back, on its own port (8444) alongside WS on 443 rather
+than replacing it — `vless.Manager.AddUser`/`RemoveUser` register/remove
+every client on both inbounds, so one UUID works over either transport
+(see `GenerateExitConfigs`, which now emits a WS link and a Reality link
+per location). A user's subscription doubles from 5 links to 10 as a
+result — both are the same account, not two accounts to manage.
+
+**No XTLS Vision flow — tried, dropped.** The first deploy used
+`flow: xtls-rprx-vision` on the Reality inbound: handshake completed,
+some traffic reached EXIT, then XRay closed the connection to the client
+with FIN after a few packets, no XRay log line either way (looked
+identical to "Why Reality was dropped" above, but wasn't the same bug —
+neither DNAT nor the `nobody` UID issue were present this time). Root
+cause, confirmed directly in xray-core's own source
+(`proxy/vless/inbound/inbound.go`): Vision flow unconditionally rejects
+any UDP sub-request over the connection —
+`case protocol.RequestCommandUDP: return errors.New(flow + " doesn't
+support UDP")` — which real client traffic (Happ needs UDP for at least
+DNS through the tunnel) hits in practice even when a single quick manual
+test connection doesn't. Vision's other half, a direct socket splice
+bypassing XRay's own buffers, is an optimization for terminating the real
+destination directly — it doesn't apply the way it's meant to here
+anyway, since ENTRY always re-encapsulates into a fresh, separate VLESS
+connection toward EXIT regardless (see "The ENTRY→EXIT hop" below).
+Reality's own anti-probing masquerade works fully without Vision — plain
+`flow: ""` is a normal, fully-supported path in xray-core, not a degraded
+fallback. **Don't re-add Vision here without re-reading this paragraph
+first** — it reproduces this exact failure.
+
+**Before deploying**, re-verify the two things that broke Reality last
+time haven't regressed on ENTRY — a regression here reproduces the exact
+same symptom and gets mis-blamed on Reality/Happ a second time:
+
+1. `iptables -t nat -L PREROUTING -n -v` — no DNAT rule for port 443 (or
+   any other port this now touches).
+2. `systemctl show xray -p User` (or check the unit file directly) — XRay
+   must be running as its own dedicated user, not `nobody` or `root`.
+
+**Deploy steps:**
+
+1. Generate a fresh Reality keypair — either `xray x25519` on ENTRY, or
+   trust the one already baked into this repo's `entry-config.json`
+   (public half in `config.yaml`'s `vless_public_key`, matching private
+   half below). **The private key must go directly into ENTRY's
+   `/usr/local/etc/xray/config.json` — never into `config.yaml` or any
+   other file this repo tracks in git.**
+2. In `entry-config.json`'s new `vless-reality-in` inbound, replace
+   `"REPLACE_WITH_PRIVATE_KEY_SEE_DEPLOY_NOTES"` with the real private
+   key, then deploy:
+   ```
+   scp vless/entry-config.json root@91.107.126.96:/usr/local/etc/xray/config.json
+   ssh root@91.107.126.96 'systemctl restart xray && systemctl --no-pager status xray'
+   ```
+3. Confirm XRay actually bound the new port: `ss -tlnp | grep :8444` on
+   ENTRY should show XRay's PID (same one holding :443).
+4. Make sure port 8444 is open in whatever firewall/security-group sits in
+   front of ENTRY — a new port needs an explicit allow rule same as any
+   other.
+5. Set `xray_enabled: true` (already is) and `vless_reality_port: 8444` in
+   this app's own `config.yaml`, then restart `oxy`. `vless_sni`,
+   `vless_fingerprint`, `vless_public_key`, `vless_short_id` must match
+   `entry-config.json`'s `realitySettings` exactly, field for field.
+6. `GET /api/vless?token=<a real token>` — should now provision both
+   inbounds; fetch `/api/sub?token=...`, base64-decode it, and confirm it
+   contains 10 lines (5 `security=none&type=ws`, 5
+   `security=reality&type=tcp`) instead of 5.
+7. Import the Reality link into Happ and confirm it connects — this is a
+   genuinely new link format, so this is the first real end-to-end test of
+   whether Happ actually likes it (per "Why Reality was dropped" above,
+   there's good reason to expect yes, but it was never actually confirmed
+   post-fix).
+
+**Masquerade target (`sni`/`dest`)**: `www.microsoft.com` — must be a
+real, independent, TLS 1.3-serving site, never this service's own domain
+(Reality "borrows" that site's actual certificate/handshake for anyone
+probing without the right key — impersonating your own domain proves
+nothing to a prober and defeats the entire mechanism). Swappable later by
+changing `dest`/`serverNames` in `entry-config.json` and `vless_sni` in
+`config.yaml` together — they must always match.
+
+**If Reality still doesn't connect after all of the above**: don't
+re-litigate "does Happ support Reality" (it does, confirmed independently
+of this codebase) — go straight to `journalctl -u xray -f` on ENTRY while
+testing, same as the WS investigation above. Zero log lines for the
+connection attempt means traffic still isn't reaching XRay at all (repeat
+the two preconditions above); log lines with a TLS/handshake error mean
+the `dest`/`serverNames`/`shortIds`/`privateKey` don't actually match what
+the client is presenting.
+
+## Abandoning Reality
+
+Reality did eventually connect end to end (see "No XTLS Vision flow"
+above for the specific bug that blocked it at first), but kept surfacing
+enough follow-on issues in production that it wasn't worth the ongoing
+cost relative to a plain, boring alternative — VLESS+gRPC (below), which
+needs no keys, no masquerade target to maintain, and no XTLS edge cases.
+
+**Reality is disabled, not removed**: `vless_reality_port: 0` in
+`config.yaml` is the only thing that actually turns it off — main.go
+leaves `vless.Config.RealityInboundTag` empty, which makes
+`inboundRegistrations()` skip it entirely (no new user ever gets
+registered on `vless-reality-in` again) and `GenerateExitConfigs` stop
+emitting Reality links. `entry-config.json`'s `vless-reality-in` inbound,
+the Go code in `vless.go`, and the key material in `config.yaml` are all
+left in place untouched, specifically so reviving it later (if the
+tradeoff ever looks different) is a config flip plus a restart, not a
+rebuild from scratch. Existing users' Reality registrations in XRay's live
+memory will quietly stop being refreshed by `SyncUsers` and disappear on
+XRay's next restart — expected, not a bug, for a transport nobody's
+`GenerateExitConfigs` output points at anymore.
+
+## Adding gRPC
+
+VLESS+gRPC on port 8445 (`vless-grpc-in`) — plain VLESS over HTTP/2, no
+TLS, no Reality keys, alongside WS. Confirmed in xray-core's own source
+(`transport/internet/grpc/hub.go`) that its gRPC server only attaches TLS
+credentials when a TLS block exists in `streamSettings` — with `security:
+"none"` (no such block), it runs unencrypted (h2c), so this needs no
+certificate at all, same operational simplicity as WS.
+
+Structurally identical to how Reality was added: `vless.Config.GrpcInboundTag`/
+`GrpcPort`/`GrpcServiceName`, `inboundRegistrations()` includes the gRPC
+tag whenever `GrpcInboundTag` is set, `grpcLinkFor` renders the client
+link, `GenerateExitConfigs` appends one gRPC link per location alongside
+WS. No flow/UDP concerns here at all — gRPC's `network` type doesn't
+touch XTLS, so none of the Reality-specific failure modes above apply.
+
+`vless_grpc_service_name` must match `streamSettings.grpcSettings
+.serviceName` in `entry-config.json` exactly (currently `"vless-grpc"` —
+can be any string, it's not a secret, just a path component of the gRPC
+service). Deploy the same way as Reality was: update `entry-config.json`,
+`scp`/restart XRay on ENTRY, set `vless_grpc_port: 8445` in `config.yaml`,
+restart `oxy`. Whether Happ's UI actually exposes gRPC as a transport
+option hasn't been independently confirmed the way the multi-link
+subscription format and Reality support were — this needs a real
+end-to-end test, same as Reality did.
+
 ## Tradeoff: the website no longer shares port 443
 
 Reality's `dest`-fallback let non-VLESS traffic on 443 transparently reach
@@ -129,8 +277,10 @@ default that made sense for Reality, but was actually already present
 *before* Reality was turned on, back when the inbound was plain
 `security=none` TCP. That mismatch (server requiring Vision, client not
 offering it) is a plausible contributor to VLESS never working reliably
-even in that earliest phase. `NewManager` no longer defaults Flow (or
-Fingerprint) at all — both are left empty unless a caller sets them
+even in that earliest phase. There's no `Flow` config field at all
+anymore (see "No XTLS Vision flow" above for the rest of that story) —
+every registration always uses flow `""`, and `NewManager` still doesn't
+default `Fingerprint` either, left empty unless a caller sets it
 explicitly, which is correct for WS and means this class of mismatch can't
 silently reappear by omission.
 
@@ -143,10 +293,15 @@ vless_public_host: "oxyproxy.online"   # plain A record at ENTRY, no CDN needed
 vless_port: 443
 vless_ws_path: "/ws"
 vless_uuid: "79061cd1-6920-42a9-bfc6-57ed45a5552a"   # seed/test client only, see below
-# Reality material — not currently applied, kept for a possible revival:
-vless_public_key: "WSlRJj8n5buuRkWGyTT8hShzn7GK5-3xusNIId-0bCY"
-vless_short_id: "696eb292"
-vless_sni: "oxyproxy.online"
+# Reality — DISABLED (0). Fields kept, not deleted; see "Abandoning Reality" above.
+vless_reality_port: 0
+vless_fingerprint: "chrome"
+vless_public_key: "gfTPaD-2EoEyrnxx8m6sTJwyVSz6YUGAER2HAOrzPVo"
+vless_short_id: "40ef17d5d9ef84f5"
+vless_sni: "www.microsoft.com"
+# gRPC — 0/omitted keeps it fully off; see "Adding gRPC" above.
+vless_grpc_port: 8445
+vless_grpc_service_name: "vless-grpc"
 ```
 
 `vless_uuid` is **not read by the Go backend** — it's only a seed/test

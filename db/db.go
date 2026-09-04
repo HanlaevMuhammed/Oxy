@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -45,8 +46,12 @@ type User struct {
 	// one-time backfill of partners who earned days before this field
 	// existed.
 	PartnerNumber int
-	ExpiresAt     time.Time
-	CreatedAt     time.Time
+	// GrpcUpdateNotified is set once bot.handleStart has shown this user
+	// the one-time "we moved WS to gRPC, re-add your subscription" notice
+	// (see MarkGrpcUpdateNotified) — never shown again after that.
+	GrpcUpdateNotified bool
+	ExpiresAt          time.Time
+	CreatedAt          time.Time
 }
 
 // IsActive reports whether the user's subscription is currently valid.
@@ -195,6 +200,27 @@ CREATE TABLE IF NOT EXISTS alerts (
 
 CREATE INDEX IF NOT EXISTS idx_server_metrics_server_created ON server_metrics(server, created_at);
 CREATE INDEX IF NOT EXISTS idx_admin_login_attempts_ip_created ON admin_login_attempts(ip, created_at);
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	code TEXT UNIQUE NOT NULL,
+	days INTEGER NOT NULL,
+	max_uses INTEGER NOT NULL DEFAULT 1,
+	used_count INTEGER NOT NULL DEFAULT 0,
+	created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- One row per (code, user) that has ever successfully redeemed that code —
+-- the actual guard against a single user redeeming the same code multiple
+-- times. used_count/max_uses on promo_codes alone only cap the TOTAL
+-- number of redemptions across everyone; without this table nothing would
+-- stop one user from redeeming a max_uses>1 code repeatedly themselves.
+CREATE TABLE IF NOT EXISTS promo_redemptions (
+	code_id INTEGER NOT NULL,
+	telegram_id INTEGER NOT NULL,
+	redeemed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+	PRIMARY KEY (code_id, telegram_id)
+);
 `
 	if _, err := d.conn.Exec(schema); err != nil {
 		return err
@@ -217,6 +243,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_login_attempts_ip_created ON admin_login_at
 		{"referral_earned_days", "INTEGER NOT NULL DEFAULT 0"},
 		{"referral_payment_credited", "INTEGER NOT NULL DEFAULT 0"},
 		{"partner_number", "INTEGER"},
+		{"grpc_update_notified", "INTEGER NOT NULL DEFAULT 0"},
 	}
 	for _, c := range columns {
 		_, err := d.conn.Exec(fmt.Sprintf("ALTER TABLE users ADD COLUMN %s %s", c.name, c.definition))
@@ -369,18 +396,18 @@ func (d *DB) MarkTokenUsed(telegramID int64) error {
 	return err
 }
 
-const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, referral_payment_credited, partner_number, token_created_at, token_used_at, expires_at, created_at`
+const userColumns = `id, telegram_id, token, config, client_ip, client_private_key, client_public_key, auto_renew, email, trial_used, subscription_id, subscription_last_charged_at, vless_uuid, referred_by, referral_earned_days, referral_payment_credited, partner_number, grpc_update_notified, token_created_at, token_used_at, expires_at, created_at`
 
 func scanUser(row *sql.Row) (*User, error) {
 	var u User
 	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
-	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited int64
+	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited, grpcUpdateNotified int64
 	var partnerNumber sql.NullInt64
 	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
 
 	err := row.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
 		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
-		&referralPaymentCredited, &partnerNumber, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+		&referralPaymentCredited, &partnerNumber, &grpcUpdateNotified, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -400,6 +427,7 @@ func scanUser(row *sql.Row) (*User, error) {
 	u.ReferredBy = referredBy.String
 	u.ReferralEarnedDays = int(referralEarnedDays)
 	u.ReferralPaymentCredited = referralPaymentCredited != 0
+	u.GrpcUpdateNotified = grpcUpdateNotified != 0
 	if partnerNumber.Valid {
 		u.PartnerNumber = int(partnerNumber.Int64)
 	}
@@ -537,6 +565,18 @@ func (d *DB) MarkSubscriptionCharged(telegramID int64) error {
 func (d *DB) SetTrialUsed(telegramID int64) error {
 	_, err := d.conn.Exec(
 		`UPDATE users SET trial_used = 1 WHERE telegram_id = ?`,
+		telegramID,
+	)
+	return err
+}
+
+// MarkGrpcUpdateNotified records that telegramID has been shown the
+// one-time "we moved WS to gRPC, re-add your subscription" notice (see
+// bot.handleStart) — called right after sending it, so it's never shown
+// to the same user twice.
+func (d *DB) MarkGrpcUpdateNotified(telegramID int64) error {
+	_, err := d.conn.Exec(
+		`UPDATE users SET grpc_update_notified = 1 WHERE telegram_id = ?`,
 		telegramID,
 	)
 	return err
@@ -1143,13 +1183,13 @@ func (d *DB) SearchUsers(query string, limit int) ([]User, error) {
 func scanUserRows(rows *sql.Rows) (*User, error) {
 	var u User
 	var config, clientIP, privKey, pubKey, email, subscriptionID, vlessUUID, referredBy sql.NullString
-	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited int64
+	var autoRenew, trialUsed, referralEarnedDays, referralPaymentCredited, grpcUpdateNotified int64
 	var partnerNumber sql.NullInt64
 	var subscriptionLastChargedAt, tokenCreatedAt, tokenUsedAt, expiresAt, createdAt sql.NullTime
 
 	err := rows.Scan(&u.ID, &u.TelegramID, &u.Token, &config, &clientIP, &privKey, &pubKey, &autoRenew, &email,
 		&trialUsed, &subscriptionID, &subscriptionLastChargedAt, &vlessUUID, &referredBy, &referralEarnedDays,
-		&referralPaymentCredited, &partnerNumber, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
+		&referralPaymentCredited, &partnerNumber, &grpcUpdateNotified, &tokenCreatedAt, &tokenUsedAt, &expiresAt, &createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -1166,6 +1206,7 @@ func scanUserRows(rows *sql.Rows) (*User, error) {
 	u.ReferredBy = referredBy.String
 	u.ReferralEarnedDays = int(referralEarnedDays)
 	u.ReferralPaymentCredited = referralPaymentCredited != 0
+	u.GrpcUpdateNotified = grpcUpdateNotified != 0
 	if partnerNumber.Valid {
 		u.PartnerNumber = int(partnerNumber.Int64)
 	}
@@ -1451,4 +1492,132 @@ func (d *DB) ListAlerts(limit int) ([]Alert, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// --- Promo codes -----------------------------------------------------------
+
+// PromoCode is one row from promo_codes, for the admin panel's promo page.
+type PromoCode struct {
+	ID        int64
+	Code      string
+	Days      int
+	MaxUses   int
+	UsedCount int
+	CreatedAt time.Time
+}
+
+// Errors RedeemPromoCode can return, distinguished so callers (or their
+// logs) can tell why a redemption failed — even if the bot currently shows
+// the same generic message for all of them.
+var (
+	ErrPromoCodeNotFound    = errors.New("promo code not found")
+	ErrPromoCodeExhausted   = errors.New("promo code has no uses left")
+	ErrPromoCodeAlreadyUsed = errors.New("promo code already redeemed by this user")
+)
+
+// normalizePromoCode uppercases and trims a promo code so "save2026",
+// " SAVE2026 ", and "SAVE2026" all refer to the same row — codes are
+// meant to be typed by hand into a Telegram chat, and are not
+// case-sensitive secrets the way a password would be.
+func normalizePromoCode(code string) string {
+	return strings.ToUpper(strings.TrimSpace(code))
+}
+
+// CreatePromoCode creates a new redeemable promo code — the admin panel's
+// creation form.
+func (d *DB) CreatePromoCode(code string, days, maxUses int) error {
+	_, err := d.conn.Exec(
+		`INSERT INTO promo_codes (code, days, max_uses) VALUES (?, ?, ?)`,
+		normalizePromoCode(code), days, maxUses,
+	)
+	return err
+}
+
+// ListPromoCodes returns every promo code, newest first, for the admin
+// panel's promo page.
+func (d *DB) ListPromoCodes() ([]PromoCode, error) {
+	rows, err := d.conn.Query(`SELECT id, code, days, max_uses, used_count, created_at FROM promo_codes ORDER BY id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PromoCode
+	for rows.Next() {
+		var p PromoCode
+		if err := rows.Scan(&p.ID, &p.Code, &p.Days, &p.MaxUses, &p.UsedCount, &p.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
+// RedeemPromoCode atomically validates and consumes one use of code for
+// telegramID, returning the number of days to credit on success. Callers
+// still need to apply those days themselves (e.g. via ExtendSubscription)
+// — this only handles the promo code's own bookkeeping (use count, one
+// redemption per user), not the subscription side effect.
+//
+// The three failure modes are distinguished by sentinel error (not found,
+// exhausted, already used by this telegramID) rather than a single bool,
+// even though the bot currently collapses all of them into one generic
+// "неверный" message — that's a product choice about what to show a user,
+// not a reason to throw away information a log line might want later.
+//
+// Runs inside one transaction so a code sitting exactly at its last use
+// can't be redeemed twice by two near-simultaneous callers — in practice
+// this app's single sqlite connection (see Open's SetMaxOpenConns(1))
+// already serializes every query, but the transaction makes that
+// atomicity a property of this function rather than an accident of how
+// the connection pool happens to be configured elsewhere.
+func (d *DB) RedeemPromoCode(code string, telegramID int64) (days int, err error) {
+	code = normalizePromoCode(code)
+
+	tx, err := d.conn.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var id int64
+	row := tx.QueryRow(`SELECT id, days FROM promo_codes WHERE code = ?`, code)
+	if err := row.Scan(&id, &days); err != nil {
+		if err == sql.ErrNoRows {
+			return 0, ErrPromoCodeNotFound
+		}
+		return 0, err
+	}
+
+	var alreadyUsed int
+	if err := tx.QueryRow(
+		`SELECT COUNT(*) FROM promo_redemptions WHERE code_id = ? AND telegram_id = ?`,
+		id, telegramID,
+	).Scan(&alreadyUsed); err != nil {
+		return 0, err
+	}
+	if alreadyUsed > 0 {
+		return 0, ErrPromoCodeAlreadyUsed
+	}
+
+	res, err := tx.Exec(`UPDATE promo_codes SET used_count = used_count + 1 WHERE id = ? AND used_count < max_uses`, id)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if affected == 0 {
+		return 0, ErrPromoCodeExhausted
+	}
+
+	if _, err := tx.Exec(`INSERT INTO promo_redemptions (code_id, telegram_id) VALUES (?, ?)`, id, telegramID); err != nil {
+		return 0, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return days, nil
 }
